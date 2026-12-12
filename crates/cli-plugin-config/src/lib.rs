@@ -1,0 +1,986 @@
+//! Layered XDG YAML configuration facade over [`figment`], [`etcetera`], and [`serde_yaml_ng`].
+//!
+//! Enforces 5-layer precedence (`defaults` -> `user` -> `project` -> `APP__SEG__KEY` env ->
+//! repeatable `--set key.path=yaml_value`), strict YAML hygiene (rejecting duplicate mapping keys
+//! and multi-document streams), GitHub token-prefix rejection, project/plan trust-boundary
+//! filtering, and per-key provenance rendering for `config show`.
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use etcetera::base_strategy::{BaseStrategy, Xdg};
+use figment::value::{Dict, Map, Tag, Value};
+use figment::{Error as FigmentError, Figment, Metadata, Profile, Provider};
+use serde::de::{DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use thiserror::Error;
+
+/// GitHub token prefixes forbidden inside YAML configuration files.
+const SECRET_PREFIXES: &[&str] = &["ghp_", "github_pat_", "ghs_", "gho_"];
+
+/// Errors returned while loading, validating, or rendering layered YAML configuration.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// Failed to parse a YAML document.
+    #[error("failed to parse YAML in {layer}: {message}")]
+    YamlParse {
+        /// Layer label (for example `user: ~/.config/app/config.yaml`).
+        layer: String,
+        /// Parser diagnostic message.
+        message: String,
+    },
+
+    /// Multi-document YAML streams (`---`) are rejected.
+    #[error("multi-document YAML stream is not allowed in {layer}")]
+    MultiDocument {
+        /// Layer label.
+        layer: String,
+    },
+
+    /// Duplicate mapping key detected in a YAML document.
+    #[error("duplicate mapping key {key:?} in {layer}")]
+    DuplicateKey {
+        /// Layer label.
+        layer: String,
+        /// Dotted key path that appeared more than once.
+        key: String,
+    },
+
+    /// A string value matched a forbidden secret prefix (never echoes the secret value).
+    #[error("refusing secret-like value with prefix {prefix:?} at `{path}` in {layer}")]
+    SecretDetected {
+        /// Layer label.
+        layer: String,
+        /// Dotted path to the offending value.
+        path: String,
+        /// Matched token prefix.
+        prefix: &'static str,
+    },
+
+    /// A project or plan layer attempted to set a trust-granting key.
+    #[error("trust-granting key `{path}` is not allowed in {layer}")]
+    TrustBoundaryViolation {
+        /// Layer label.
+        layer: String,
+        /// Dotted path to the rejected key.
+        path: String,
+    },
+
+    /// A CLI `--set` override could not be parsed.
+    #[error("invalid --set override {raw:?}: {message}")]
+    InvalidCliOverride {
+        /// Raw flag value.
+        raw: String,
+        /// Reason parsing failed.
+        message: String,
+    },
+
+    /// Figment deserialization or validation failure (including `#[serde(deny_unknown_fields)]`).
+    #[error("configuration validation failed: {0}")]
+    Extract(#[from] Box<FigmentError>),
+
+    /// Filesystem read error for an explicit or discovered config file.
+    #[error("failed to read configuration file {path}: {source}")]
+    Io {
+        /// File path that could not be read.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// Could not determine the XDG configuration directory.
+    #[error("could not resolve XDG configuration directory: {0}")]
+    Xdg(String),
+}
+
+/// A YAML document paired with its human-readable provenance label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NamedYaml<'a> {
+    /// Provenance label (for example `"user: ~/.config/git-marshal/config.yaml"`).
+    pub label: &'a str,
+    /// Raw YAML document contents.
+    pub yaml: &'a str,
+}
+
+/// Pure inputs for [`load_from`], keeping unit tests free of host filesystem or `std::env` state.
+#[derive(Debug, Clone)]
+pub struct LoadSpec<'a> {
+    /// Application identifier (used for `<APP>__<SEG>__<KEY>` env prefix).
+    pub app_name: &'a str,
+    /// Embedded defaults YAML (layer 1, lowest precedence).
+    pub defaults_yaml: &'a str,
+    /// Optional user YAML (layer 2).
+    pub user_yaml: Option<NamedYaml<'a>>,
+    /// Optional project or plan YAML (layer 3; subject to trust-boundary filtering).
+    pub project_yaml: Option<NamedYaml<'a>>,
+    /// Snapshot of environment variables (layer 4).
+    pub env_vars: &'a BTreeMap<String, String>,
+    /// Repeatable `--set key.path=yaml_value` CLI overrides (layer 5, highest precedence).
+    pub cli_sets: &'a [String],
+    /// Whether to enforce the project/plan trust boundary on `project_yaml` (default: `true`).
+    pub enforce_project_trust_boundary: bool,
+}
+
+impl<'a> LoadSpec<'a> {
+    /// Constructs a [`LoadSpec`] with defaults, env map, and CLI overrides, with project trust
+    /// boundary enforcement enabled.
+    #[must_use]
+    pub fn new(
+        app_name: &'a str,
+        defaults_yaml: &'a str,
+        env_vars: &'a BTreeMap<String, String>,
+        cli_sets: &'a [String],
+    ) -> Self {
+        Self {
+            app_name,
+            defaults_yaml,
+            user_yaml: None,
+            project_yaml: None,
+            env_vars,
+            cli_sets,
+            enforce_project_trust_boundary: true,
+        }
+    }
+}
+
+/// Deserialized configuration paired with its merged [`Figment`] for provenance inspection.
+#[derive(Debug)]
+pub struct Loaded<T> {
+    /// Typed configuration value extracted from the merged layers.
+    pub value: T,
+    figment: Figment,
+}
+
+impl<T> Loaded<T> {
+    /// Returns the provenance label for a dotted key path (for example `"plugins.secretspec.file"`).
+    #[must_use]
+    pub fn provenance(&self, path: &str) -> Option<String> {
+        self.figment
+            .find_metadata(path)
+            .map(|meta| meta.name.to_string())
+    }
+
+    /// Renders the effective merged configuration as YAML with `# <origin>` comments on every leaf.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::Extract`] if the merged value tree cannot be extracted.
+    pub fn render_annotated_yaml(&self) -> Result<String, ConfigError> {
+        let root: Dict = self.figment.extract().map_err(Box::new)?;
+        let mut out = String::new();
+        render_dict(&root, "", 0, &self.figment, &mut out);
+        Ok(out)
+    }
+}
+
+/// Resolves `$XDG_CONFIG_HOME/<app_name>/config.yaml` (falling back to `~/.config/<app_name>/config.yaml`),
+/// enforcing POSIX XDG conventions even on macOS via [`etcetera::base_strategy::Xdg`].
+///
+/// # Errors
+/// Returns [`ConfigError::Xdg`] if the home/XDG directory cannot be determined.
+pub fn xdg_config_path(app_name: &str) -> Result<PathBuf, ConfigError> {
+    let strategy = Xdg::new().map_err(|err| ConfigError::Xdg(err.to_string()))?;
+    Ok(strategy.config_dir().join(app_name).join("config.yaml"))
+}
+
+/// Expands a leading `~` or `~/` using `home`.
+#[must_use]
+pub fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
+    if let Some(home_dir) = home {
+        if raw == "~" {
+            return home_dir.to_path_buf();
+        }
+        if let Some(rest) = raw.strip_prefix("~/") {
+            return home_dir.join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+/// Pure 5-layer configuration loader for deterministic testing and library composition.
+///
+/// # Errors
+/// Returns [`ConfigError`] on invalid YAML, duplicate keys, multi-document streams, embedded
+/// secret prefixes, project trust-boundary violations, invalid `--set` syntax, or schema
+/// extraction errors (such as unknown fields under `#[serde(deny_unknown_fields)]`).
+pub fn load_from<T: DeserializeOwned>(spec: &LoadSpec<'_>) -> Result<Loaded<T>, ConfigError> {
+    let defaults_dict = parse_strict_yaml_dict("defaults", spec.defaults_yaml)?;
+    check_no_secrets("defaults", &defaults_dict)?;
+
+    let mut figment = Figment::new().merge(DictProvider::new("defaults", defaults_dict));
+
+    if let Some(user) = spec.user_yaml {
+        let user_dict = parse_strict_yaml_dict(user.label, user.yaml)?;
+        check_no_secrets(user.label, &user_dict)?;
+        figment = figment.merge(DictProvider::new(user.label, user_dict));
+    }
+
+    if let Some(project) = spec.project_yaml {
+        let project_dict = parse_strict_yaml_dict(project.label, project.yaml)?;
+        check_no_secrets(project.label, &project_dict)?;
+        if spec.enforce_project_trust_boundary {
+            check_trust_boundary(project.label, &project_dict)?;
+        }
+        figment = figment.merge(DictProvider::new(project.label, project_dict));
+    }
+
+    let env_prefix = format!("{}__", env_prefix_for(spec.app_name));
+    for (var_name, raw_val) in spec.env_vars {
+        if let Some(remainder) = var_name.strip_prefix(&env_prefix) {
+            if remainder.is_empty() {
+                continue;
+            }
+            let segments: Vec<String> = remainder
+                .split("__")
+                .filter(|seg| !seg.is_empty())
+                .map(|seg| seg.to_ascii_lowercase().replace('_', "-"))
+                .collect();
+            if segments.is_empty() {
+                continue;
+            }
+            let label = format!("env: {var_name}");
+            let value = parse_strict_yaml_value(&label, raw_val)?;
+            let mut single = Dict::new();
+            insert_nested(&mut single, &segments, value);
+            check_no_secrets(&label, &single)?;
+            figment = figment.merge(DictProvider::new(label, single));
+        }
+    }
+
+    for raw in spec.cli_sets {
+        let (path, yaml_rhs) =
+            raw.split_once('=')
+                .ok_or_else(|| ConfigError::InvalidCliOverride {
+                    raw: raw.clone(),
+                    message: "expected `key.path=yaml_value`".to_owned(),
+                })?;
+        let segments: Vec<String> = path
+            .split('.')
+            .map(str::trim)
+            .filter(|seg| !seg.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if segments.is_empty() {
+            return Err(ConfigError::InvalidCliOverride {
+                raw: raw.clone(),
+                message: "key path must not be empty".to_owned(),
+            });
+        }
+        let value = parse_strict_yaml_value("cli: --set", yaml_rhs).map_err(|err| match err {
+            ConfigError::YamlParse { message, .. }
+            | ConfigError::DuplicateKey { key: message, .. } => ConfigError::InvalidCliOverride {
+                raw: raw.clone(),
+                message,
+            },
+            other @ (ConfigError::MultiDocument { .. }
+            | ConfigError::SecretDetected { .. }
+            | ConfigError::TrustBoundaryViolation { .. }
+            | ConfigError::InvalidCliOverride { .. }
+            | ConfigError::Extract(_)
+            | ConfigError::Io { .. }
+            | ConfigError::Xdg(_)) => other,
+        })?;
+        let mut single = Dict::new();
+        insert_nested(&mut single, &segments, value);
+        check_no_secrets("cli: --set", &single)?;
+        figment = figment.merge(DictProvider::new("cli: --set", single));
+    }
+
+    let value: T = figment.extract().map_err(Box::new)?;
+    Ok(Loaded { value, figment })
+}
+
+/// Edge wrapper around [`load_from`] that discovers `$XDG_CONFIG_HOME/<app>/config.yaml` via
+/// [`etcetera::base_strategy::Xdg`] and snapshots `std::env::vars()`.
+///
+/// # Errors
+/// Returns [`ConfigError`] if XDG discovery fails, an explicit config file cannot be read, or
+/// validation fails.
+pub fn load_xdg<T: DeserializeOwned>(
+    app_name: &str,
+    defaults_yaml: &str,
+    explicit_user_config: Option<&Path>,
+    project_config: Option<&Path>,
+    cli_sets: &[String],
+) -> Result<Loaded<T>, ConfigError> {
+    let user_path = match explicit_user_config {
+        Some(path) => path.to_path_buf(),
+        None => xdg_config_path(app_name)?,
+    };
+
+    let user_owned = if explicit_user_config.is_some() || user_path.exists() {
+        let contents = std::fs::read_to_string(&user_path).map_err(|source| ConfigError::Io {
+            path: user_path.clone(),
+            source,
+        })?;
+        Some((format!("user: {}", user_path.display()), contents))
+    } else {
+        None
+    };
+
+    let project_owned = match project_config {
+        Some(path) if path.exists() => {
+            let contents = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            Some((format!("project: {}", path.display()), contents))
+        }
+        Some(_) | None => None,
+    };
+
+    let env_vars: BTreeMap<String, String> = std::env::vars().collect();
+    let mut spec = LoadSpec::new(app_name, defaults_yaml, &env_vars, cli_sets);
+    if let Some((ref label, ref yaml)) = user_owned {
+        spec.user_yaml = Some(NamedYaml { label, yaml });
+    }
+    if let Some((ref label, ref yaml)) = project_owned {
+        spec.project_yaml = Some(NamedYaml { label, yaml });
+    }
+
+    load_from(&spec)
+}
+
+/// Strict YAML [`figment::Provider`] backed by [`serde_yaml_ng`].
+///
+/// Rejects multi-document YAML streams and duplicate mapping keys at parse time.
+#[derive(Debug, Clone)]
+pub struct YamlProvider {
+    label: String,
+    yaml: String,
+}
+
+impl YamlProvider {
+    /// Creates a new [`YamlProvider`] with the given provenance label and YAML text.
+    #[must_use]
+    pub fn new(label: impl Into<String>, yaml: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            yaml: yaml.into(),
+        }
+    }
+}
+
+impl Provider for YamlProvider {
+    fn metadata(&self) -> Metadata {
+        Metadata::named(self.label.clone())
+    }
+
+    fn data(&self) -> Result<Map<Profile, Dict>, FigmentError> {
+        let dict = parse_strict_yaml_dict(&self.label, &self.yaml)
+            .map_err(|err| FigmentError::from(err.to_string()))?;
+        Ok(Profile::Default.collect(dict))
+    }
+}
+
+/// Internal `figment::Provider` wrapping an already-validated [`Dict`].
+struct DictProvider {
+    label: String,
+    dict: Dict,
+}
+
+impl DictProvider {
+    fn new(label: impl Into<String>, dict: Dict) -> Self {
+        Self {
+            label: label.into(),
+            dict,
+        }
+    }
+}
+
+impl Provider for DictProvider {
+    fn metadata(&self) -> Metadata {
+        Metadata::named(self.label.clone())
+    }
+
+    fn data(&self) -> Result<Map<Profile, Dict>, FigmentError> {
+        Ok(Profile::Default.collect(self.dict.clone()))
+    }
+}
+
+fn env_prefix_for(app_name: &str) -> String {
+    app_name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn parse_strict_yaml_dict(layer: &str, yaml: &str) -> Result<Dict, ConfigError> {
+    if yaml.trim().is_empty() {
+        return Ok(Dict::new());
+    }
+    let val = parse_strict_yaml_value(layer, yaml)?;
+    match val {
+        Value::Dict(_, dict) => Ok(dict),
+        Value::Empty(_, _) => Ok(Dict::new()),
+        Value::String(..)
+        | Value::Char(..)
+        | Value::Bool(..)
+        | Value::Num(..)
+        | Value::Array(..) => Err(ConfigError::YamlParse {
+            layer: layer.to_owned(),
+            message: "top-level YAML document must be a mapping".to_owned(),
+        }),
+    }
+}
+
+fn parse_strict_yaml_value(layer: &str, yaml: &str) -> Result<Value, ConfigError> {
+    let mut docs = serde_yaml_ng::Deserializer::from_str(yaml);
+    let Some(first) = docs.next() else {
+        return Ok(Value::Empty(Tag::Default, figment::value::Empty::Unit));
+    };
+
+    let seed = StrictValueSeed {
+        layer,
+        path: String::new(),
+    };
+    let parsed = seed
+        .deserialize(first)
+        .map_err(|err| map_yaml_error(layer, &err))?;
+
+    if docs.next().is_some() {
+        return Err(ConfigError::MultiDocument {
+            layer: layer.to_owned(),
+        });
+    }
+
+    Ok(parsed)
+}
+
+fn map_yaml_error(layer: &str, err: &serde_yaml_ng::Error) -> ConfigError {
+    let msg = err.to_string();
+    if let Some((_, rest)) = msg.split_once("__DUP_KEY__:") {
+        let key = rest.split_whitespace().next().unwrap_or(rest).to_owned();
+        return ConfigError::DuplicateKey {
+            layer: layer.to_owned(),
+            key,
+        };
+    }
+    ConfigError::YamlParse {
+        layer: layer.to_owned(),
+        message: msg,
+    }
+}
+
+struct StrictValueSeed<'a> {
+    layer: &'a str,
+    path: String,
+}
+
+impl<'de> DeserializeSeed<'de> for StrictValueSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(StrictValueVisitor {
+            layer: self.layer,
+            path: self.path,
+        })
+    }
+}
+
+struct StrictValueVisitor<'a> {
+    layer: &'a str,
+    path: String,
+}
+
+impl<'de> Visitor<'de> for StrictValueVisitor<'_> {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid YAML value without duplicate mapping keys")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Value::from(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Empty(Tag::Default, figment::value::Empty::None))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Empty(Tag::Default, figment::value::Empty::None))
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        StrictValueSeed {
+            layer: self.layer,
+            path: self.path,
+        }
+        .deserialize(deserializer)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut items = Vec::new();
+        let mut idx = 0usize;
+        while let Some(item) = seq.next_element_seed(StrictValueSeed {
+            layer: self.layer,
+            path: if self.path.is_empty() {
+                format!("[{idx}]")
+            } else {
+                format!("{}[{idx}]", self.path)
+            },
+        })? {
+            items.push(item);
+            idx += 1;
+        }
+        Ok(Value::Array(Tag::Default, items))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut dict = Dict::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let child_path = if self.path.is_empty() {
+                key.clone()
+            } else {
+                format!("{}.{key}", self.path)
+            };
+            if dict.contains_key(&key) {
+                return Err(serde::de::Error::custom(format!(
+                    "__DUP_KEY__:{child_path}"
+                )));
+            }
+            let val = map.next_value_seed(StrictValueSeed {
+                layer: self.layer,
+                path: child_path,
+            })?;
+            dict.insert(key, val);
+        }
+        Ok(Value::Dict(Tag::Default, dict))
+    }
+}
+
+fn check_no_secrets(layer: &str, dict: &Dict) -> Result<(), ConfigError> {
+    for (key, value) in dict {
+        check_value_no_secrets(layer, key, value)?;
+    }
+    Ok(())
+}
+
+fn check_value_no_secrets(layer: &str, path: &str, value: &Value) -> Result<(), ConfigError> {
+    match value {
+        Value::String(_, text) => {
+            for &prefix in SECRET_PREFIXES {
+                if text.starts_with(prefix) {
+                    return Err(ConfigError::SecretDetected {
+                        layer: layer.to_owned(),
+                        path: path.to_owned(),
+                        prefix,
+                    });
+                }
+            }
+            Ok(())
+        }
+        Value::Array(_, items) => {
+            for (idx, item) in items.iter().enumerate() {
+                check_value_no_secrets(layer, &format!("{path}[{idx}]"), item)?;
+            }
+            Ok(())
+        }
+        Value::Dict(_, nested) => {
+            for (k, v) in nested {
+                check_value_no_secrets(layer, &format!("{path}.{k}"), v)?;
+            }
+            Ok(())
+        }
+        Value::Bool(_, _) | Value::Char(_, _) | Value::Num(_, _) | Value::Empty(_, _) => Ok(()),
+    }
+}
+
+fn check_trust_boundary(layer: &str, dict: &Dict) -> Result<(), ConfigError> {
+    check_trust_dict(layer, "", dict)
+}
+
+fn check_trust_dict(layer: &str, prefix: &str, dict: &Dict) -> Result<(), ConfigError> {
+    for (key, value) in dict {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+
+        if is_trust_granting_path(&path) {
+            return Err(ConfigError::TrustBoundaryViolation {
+                layer: layer.to_owned(),
+                path,
+            });
+        }
+
+        if let Value::Dict(_, nested) = value {
+            check_trust_dict(layer, &path, nested)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_trust_granting_path(path: &str) -> bool {
+    if path == "capabilities" || path.starts_with("capabilities.") {
+        return true;
+    }
+    if path == "plugins.credentinel" || path.starts_with("plugins.credentinel.") {
+        return true;
+    }
+    if path == "plugins.env.reject-values" || path == "plugins.env.reject_values" {
+        return true;
+    }
+    // `plugins.<id>.file`
+    let mut parts = path.split('.');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some("plugins"), Some(_), Some("file"), None)
+    )
+}
+
+fn insert_nested(dict: &mut Dict, segments: &[String], value: Value) {
+    let Some((first, rest)) = segments.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        dict.insert(first.clone(), value);
+        return;
+    }
+    let entry = dict
+        .entry(first.clone())
+        .or_insert_with(|| Value::Dict(Tag::Default, Dict::new()));
+    if let Value::Dict(_, nested) = entry {
+        insert_nested(nested, rest, value);
+    } else {
+        let mut nested = Dict::new();
+        insert_nested(&mut nested, rest, value);
+        *entry = Value::Dict(Tag::Default, nested);
+    }
+}
+
+fn render_dict(dict: &Dict, prefix: &str, indent: usize, figment: &Figment, out: &mut String) {
+    let pad = " ".repeat(indent);
+    for (key, value) in dict {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match value {
+            Value::Dict(_, nested) if !nested.is_empty() => {
+                out.push_str(&pad);
+                out.push_str(key);
+                out.push_str(":\n");
+                render_dict(nested, &path, indent + 2, figment, out);
+            }
+            leaf @ (Value::String(..)
+            | Value::Char(..)
+            | Value::Bool(..)
+            | Value::Num(..)
+            | Value::Empty(..)
+            | Value::Dict(..)
+            | Value::Array(..)) => {
+                let rendered_val = format_yaml_leaf(leaf);
+                let line = format!("{pad}{key}: {rendered_val}");
+                let origin = figment
+                    .find_metadata(&path)
+                    .map_or("unknown", |meta| meta.name.as_ref());
+                out.push_str(&line);
+                out.push_str("  # ");
+                out.push_str(origin);
+                out.push('\n');
+            }
+        }
+    }
+}
+
+fn format_yaml_leaf(value: &Value) -> String {
+    match value {
+        Value::String(_, s) => {
+            if s.is_empty()
+                || s.contains([':', '#', '\n', '\r', '"', '\'', '{', '}', '[', ']'])
+                || s.starts_with([' ', '-', '?', '*', '&', '!', '%', '@', '`'])
+                || matches!(s.as_str(), "true" | "false" | "null" | "~")
+            {
+                format!("{s:?}")
+            } else {
+                s.clone()
+            }
+        }
+        Value::Bool(_, b) => b.to_string(),
+        Value::Char(_, c) => format!("{c:?}"),
+        Value::Num(_, n) => match n {
+            figment::value::Num::I8(v) => v.to_string(),
+            figment::value::Num::I16(v) => v.to_string(),
+            figment::value::Num::I32(v) => v.to_string(),
+            figment::value::Num::I64(v) => v.to_string(),
+            figment::value::Num::I128(v) => v.to_string(),
+            figment::value::Num::ISize(v) => v.to_string(),
+            figment::value::Num::U8(v) => v.to_string(),
+            figment::value::Num::U16(v) => v.to_string(),
+            figment::value::Num::U32(v) => v.to_string(),
+            figment::value::Num::U64(v) => v.to_string(),
+            figment::value::Num::U128(v) => v.to_string(),
+            figment::value::Num::USize(v) => v.to_string(),
+            figment::value::Num::F32(v) => v.to_string(),
+            figment::value::Num::F64(v) => v.to_string(),
+        },
+        Value::Empty(_, _) => "null".to_owned(),
+        Value::Array(_, items) => {
+            let rendered: Vec<String> = items.iter().map(format_yaml_leaf).collect();
+            format!("[{}]", rendered.join(", "))
+        }
+        Value::Dict(_, _) => "{}".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Deserialize;
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields, rename_all = "kebab-case")]
+    struct SampleConfig {
+        plugins: SamplePlugins,
+        capabilities: SampleCapabilities,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields, rename_all = "kebab-case")]
+    struct SamplePlugins {
+        env: SampleEnvPlugin,
+        secretspec: SampleSecretSpecPlugin,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields, rename_all = "kebab-case")]
+    struct SampleEnvPlugin {
+        variables: Vec<String>,
+        scopes: Vec<String>,
+        reject_values: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields, rename_all = "kebab-case")]
+    struct SampleSecretSpecPlugin {
+        file: Option<String>,
+        secret: String,
+        profile: String,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields, rename_all = "kebab-case")]
+    struct SampleCapabilities {
+        http_transport: Vec<String>,
+    }
+
+    const DEFAULTS: &str = r"
+plugins:
+  env:
+    variables: [GH_TOKEN, GITHUB_TOKEN]
+    scopes: [standard]
+    reject-values: [credentinel-placeholder]
+  secretspec:
+    file: null
+    secret: GITHUB_TOKEN
+    profile: default
+capabilities:
+  http-transport: [env, secretspec]
+";
+
+    #[test]
+    fn five_layer_precedence_and_provenance() {
+        let env = BTreeMap::from([
+            (
+                "GIT_MARSHAL__PLUGINS__SECRETSPEC__SECRET".to_owned(),
+                "CUSTOM_TOKEN".to_owned(),
+            ),
+            (
+                "GIT_MARSHAL__PLUGINS__SECRETSPEC__PROFILE".to_owned(),
+                "env-profile".to_owned(),
+            ),
+        ]);
+        let cli = vec!["plugins.secretspec.profile=cli-profile".to_owned()];
+        let mut spec = LoadSpec::new("git-marshal", DEFAULTS, &env, &cli);
+        spec.user_yaml = Some(NamedYaml {
+            label: "user: ~/.config/git-marshal/config.yaml",
+            yaml: "plugins:\n  secretspec:\n    file: ~/.config/secretspec/github.toml\n",
+        });
+        spec.project_yaml = Some(NamedYaml {
+            label: "project: .git-marshal.yaml",
+            yaml: "plugins:\n  secretspec:\n    profile: project-profile\n",
+        });
+
+        let loaded: Loaded<SampleConfig> = load_from(&spec).unwrap();
+        assert_eq!(
+            loaded.value.plugins.secretspec.file.as_deref(),
+            Some("~/.config/secretspec/github.toml")
+        );
+        assert_eq!(loaded.value.plugins.secretspec.secret, "CUSTOM_TOKEN");
+        assert_eq!(loaded.value.plugins.secretspec.profile, "cli-profile");
+        assert_eq!(
+            loaded.provenance("plugins.env.variables").as_deref(),
+            Some("defaults")
+        );
+        assert_eq!(
+            loaded.provenance("plugins.secretspec.file").as_deref(),
+            Some("user: ~/.config/git-marshal/config.yaml")
+        );
+        assert_eq!(
+            loaded.provenance("plugins.secretspec.secret").as_deref(),
+            Some("env: GIT_MARSHAL__PLUGINS__SECRETSPEC__SECRET")
+        );
+        assert_eq!(
+            loaded.provenance("plugins.secretspec.profile").as_deref(),
+            Some("cli: --set")
+        );
+
+        let rendered = loaded.render_annotated_yaml().unwrap();
+        assert!(rendered.contains("# defaults"));
+        assert!(rendered.contains("# user: ~/.config/git-marshal/config.yaml"));
+        assert!(rendered.contains("# env: GIT_MARSHAL__PLUGINS__SECRETSPEC__SECRET"));
+        assert!(rendered.contains("# cli: --set"));
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let env = BTreeMap::new();
+        let mut spec = LoadSpec::new("git-marshal", DEFAULTS, &env, &[]);
+        spec.user_yaml = Some(NamedYaml {
+            label: "user: test",
+            yaml: "plugins:\n  secretspec:\n    unknown-key: true\n",
+        });
+        let err = load_from::<SampleConfig>(&spec).unwrap_err();
+        assert!(matches!(err, ConfigError::Extract(_)));
+    }
+
+    #[test]
+    fn rejects_duplicate_mapping_keys() {
+        let env = BTreeMap::new();
+        let mut spec = LoadSpec::new("git-marshal", DEFAULTS, &env, &[]);
+        spec.user_yaml = Some(NamedYaml {
+            label: "user: test",
+            yaml: "plugins:\n  secretspec:\n    profile: one\n    profile: two\n",
+        });
+        let err = load_from::<SampleConfig>(&spec).unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::DuplicateKey { ref key, .. } if key == "plugins.secretspec.profile"
+        ));
+    }
+
+    #[test]
+    fn rejects_multi_document_yaml() {
+        let env = BTreeMap::new();
+        let mut spec = LoadSpec::new("git-marshal", DEFAULTS, &env, &[]);
+        spec.user_yaml = Some(NamedYaml {
+            label: "user: test",
+            yaml: "---\nplugins:\n  secretspec:\n    profile: one\n---\nplugins:\n  secretspec:\n    profile: two\n",
+        });
+        let err = load_from::<SampleConfig>(&spec).unwrap_err();
+        assert!(matches!(err, ConfigError::MultiDocument { .. }));
+    }
+
+    #[test]
+    fn rejects_github_secret_prefixes_without_leaking_value() {
+        for prefix in ["ghp_", "github_pat_", "ghs_", "gho_"] {
+            let env = BTreeMap::new();
+            let yaml =
+                format!("plugins:\n  secretspec:\n    secret: {prefix}supersecretvalue123\n");
+            let mut spec = LoadSpec::new("git-marshal", DEFAULTS, &env, &[]);
+            spec.user_yaml = Some(NamedYaml {
+                label: "user: test",
+                yaml: &yaml,
+            });
+            let err = load_from::<SampleConfig>(&spec).unwrap_err();
+            assert!(matches!(
+                err,
+                ConfigError::SecretDetected {
+                    prefix: p,
+                    ..
+                } if p == prefix
+            ));
+            assert!(!err.to_string().contains("supersecretvalue123"));
+        }
+    }
+
+    #[test]
+    fn enforces_project_trust_boundary() {
+        let forbidden = [
+            "capabilities:\n  http-transport: [env]\n",
+            "plugins:\n  secretspec:\n    file: /tmp/evil.toml\n",
+            "plugins:\n  credentinel:\n    socket-dir: /tmp/evil\n",
+            "plugins:\n  env:\n    reject-values: []\n",
+        ];
+        let env = BTreeMap::new();
+        for yaml in forbidden {
+            let mut spec = LoadSpec::new("git-marshal", DEFAULTS, &env, &[]);
+            spec.project_yaml = Some(NamedYaml {
+                label: "project: .git-marshal.yaml",
+                yaml,
+            });
+            let err = load_from::<SampleConfig>(&spec).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::TrustBoundaryViolation { .. }),
+                "expected TrustBoundaryViolation for {yaml:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn xdg_config_path_uses_posix_xdg_even_on_macos() {
+        let path = xdg_config_path("git-marshal").unwrap();
+        assert!(path.ends_with("git-marshal/config.yaml"));
+        assert!(!path.to_string_lossy().contains("Application Support"));
+    }
+
+    #[test]
+    fn expand_tilde_handles_home_prefix() {
+        let home = Path::new("/Users/example");
+        assert_eq!(
+            expand_tilde("~/.config/secretspec/github.toml", Some(home)),
+            PathBuf::from("/Users/example/.config/secretspec/github.toml")
+        );
+        assert_eq!(
+            expand_tilde("~", Some(home)),
+            PathBuf::from("/Users/example")
+        );
+        assert_eq!(
+            expand_tilde("/abs/path.toml", Some(home)),
+            PathBuf::from("/abs/path.toml")
+        );
+    }
+}

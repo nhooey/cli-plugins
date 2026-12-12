@@ -1,0 +1,15 @@
+[package]
+name = "cli-plugin-env"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Scope-limited environment token authentication plugin with placeholder rejection"
+
+[lints]
+workspace = true
+
+[dependencies]
+cli-auth-traits.workspace = true
+secrecy.workspace = true
+serde.workspace = true

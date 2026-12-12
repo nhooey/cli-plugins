@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cli-plugin-config",
+    "crates/cli-auth-traits",
+    "crates/cli-plugin-env",
+    "crates/cli-plugin-secretspec",
+    "crates/cli-auth-octocrab",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/nhooey/cli-plugins"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+indexing_slicing = "deny"
+wildcard_enum_match_arm = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+exit = "deny"
+
+[workspace.dependencies]
+cli-auth-octocrab = { path = "crates/cli-auth-octocrab" }
+cli-auth-traits = { path = "crates/cli-auth-traits" }
+cli-plugin-config = { path = "crates/cli-plugin-config" }
+cli-plugin-env = { path = "crates/cli-plugin-env" }
+cli-plugin-secretspec = { path = "crates/cli-plugin-secretspec" }
+etcetera = "0.8"
+figment = "0.10"
+http = "1"
+hyper = "1"
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+octocrab = { version = "0.44", default-features = false, features = ["default-client", "follow-redirect", "retry", "rustls", "rustls-ring", "rustls-webpki-tokio", "timeout", "tracing"] }
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_yaml_ng = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread"] }
+toml = "0.8"
+tower = "0.5"

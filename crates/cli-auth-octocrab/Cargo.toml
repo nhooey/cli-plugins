@@ -1,0 +1,25 @@
+[package]
+name = "cli-auth-octocrab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Adapter turning cli-auth-traits TransportSpec into an octocrab client over TLS or Unix socket"
+
+[lints]
+workspace = true
+
+[dependencies]
+cli-auth-traits.workspace = true
+http.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+octocrab.workspace = true
+secrecy.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["io-util"] }

@@ -1,0 +1,15 @@
+[package]
+name = "cli-auth-traits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure capability traits, plan values, and secret-safe primitives for CLI authentication plugins"
+
+[lints]
+workspace = true
+
+[dependencies]
+secrecy.workspace = true
+serde.workspace = true
+thiserror.workspace = true
