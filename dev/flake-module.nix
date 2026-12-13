@@ -2,8 +2,12 @@
   inputs,
   ...
 }:
+let
+  craneChecks = import ../nix/crane-checks.nix;
+in
 {
   imports = [
+    craneChecks.flakeModule
     inputs.devshell.flakeModule
     inputs.treefmt-nix.flakeModule
   ];
@@ -16,50 +20,21 @@
     }:
     let
       craneLib = inputs.crane.mkLib pkgs;
-      src = lib.fileset.toSource {
-        root = ../.;
-        fileset = lib.fileset.unions [
-          (craneLib.fileset.commonCargoSources ../.)
-          ../clippy.toml
-        ];
-      };
-      commonArgs = {
-        inherit src;
-        strictDeps = true;
-        pname = "cli-plugins";
-        version = "0.1.0";
-        buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
-          pkgs.libiconv
-        ];
-      };
-      cargoArtifacts = craneLib.buildDepsOnly commonArgs;
     in
     {
-      checks = {
-        cli-plugins-build = craneLib.buildPackage (
-          commonArgs
-          // {
-            inherit cargoArtifacts;
-            doCheck = false;
-          }
-        );
+      craneChecks = {
+        enable = true;
+        inherit craneLib;
+        root = ../.;
+        pname = "cli-plugins";
+        version = "0.1.0";
+        extraFilesets = [ ../clippy.toml ];
+      };
 
-        cli-plugins-clippy = craneLib.cargoClippy (
-          commonArgs
-          // {
-            inherit cargoArtifacts;
-            cargoClippyExtraArgs = "--all-targets -- --deny warnings";
-          }
-        );
-
-        cli-plugins-nextest = craneLib.cargoNextest (
-          commonArgs
-          // {
-            inherit cargoArtifacts;
-            partitions = 1;
-            partitionType = "count";
-          }
-        );
+      checks.crane-checks-eval = import ../nix/crane-checks-test.nix {
+        inherit lib pkgs craneLib;
+        inherit (craneChecks) mkCraneChecks;
+        root = ../.;
       };
 
       devshells.default = {

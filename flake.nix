@@ -16,16 +16,25 @@
       flake-parts,
       ...
     }@inputs:
+    let
+      craneChecks = import ./nix/crane-checks.nix;
+    in
     flake-parts.lib.mkFlake { inherit inputs; } {
       systems = import inputs.systems;
       imports = [
         inputs.flake-parts.flakeModules.partitions
       ];
 
+      flake = {
+        lib.mkCraneChecks = craneChecks.mkCraneChecks;
+        flakeModules.crane-checks = craneChecks.flakeModule;
+      };
+
       partitionedAttrs = {
         checks = "dev";
         devShells = "dev";
         formatter = "dev";
+        packages = "dev";
       };
 
       partitions.dev = {
