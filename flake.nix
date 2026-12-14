@@ -27,7 +27,6 @@
 
       flake = {
         lib.mkCraneChecks = craneChecks.mkCraneChecks;
-        flakeModules.crane-checks = craneChecks.flakeModule;
       };
 
       partitionedAttrs = {
