@@ -7,7 +7,6 @@ let
 in
 {
   imports = [
-    craneChecks.flakeModule
     inputs.devshell.flakeModule
     inputs.treefmt-nix.flakeModule
   ];
@@ -20,21 +19,26 @@ in
     }:
     let
       craneLib = inputs.crane.mkLib pkgs;
-    in
-    {
-      craneChecks = {
-        enable = true;
-        inherit craneLib;
+      craneResult = craneChecks.mkCraneChecks {
+        inherit lib pkgs craneLib;
         root = ../.;
         pname = "cli-plugins";
         version = "0.1.0";
         extraFilesets = [ ../clippy.toml ];
       };
+    in
+    {
+      packages = {
+        default = craneResult.package;
+        cli-plugins = craneResult.package;
+      };
 
-      checks.crane-checks-eval = import ../nix/crane-checks-test.nix {
-        inherit lib pkgs craneLib;
-        inherit (craneChecks) mkCraneChecks;
-        root = ../.;
+      checks = craneResult.checks // {
+        crane-checks-eval = import ../nix/crane-checks-test.nix {
+          inherit lib pkgs craneLib;
+          inherit (craneChecks) mkCraneChecks;
+          root = ../.;
+        };
       };
 
       devshells.default = {
