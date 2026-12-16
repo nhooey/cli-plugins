@@ -34,7 +34,7 @@ in
       };
 
       checks = craneResult.checks // {
-        crane-checks-eval = import ../nix/crane-checks-test.nix {
+        crane-checks-eval = import ../tests/crane-checks.nix {
           inherit lib pkgs craneLib;
           inherit (craneChecks) mkCraneChecks;
           root = ../.;
