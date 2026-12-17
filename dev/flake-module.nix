@@ -41,42 +41,78 @@ in
         };
       };
 
-      devshells.default = {
-        name = "cli-plugins";
-        motd = ''
-          Welcome to the cli-plugins dev shell. Run `menu` for commands.
-        '';
-        packages = [
-          pkgs.cargo
-          pkgs.cargo-nextest
-          pkgs.clippy
-          pkgs.nixfmt
-          pkgs.rustc
-          pkgs.rustfmt
-        ];
-        commands = [
-          # checks
-          {
-            category = "checks";
-            name = "lint";
-            help = "Run clippy across all targets with warnings denied";
-            command = "cargo clippy --all-targets -- -D warnings";
-          }
-          {
-            category = "checks";
-            name = "tests";
-            help = "Run workspace tests with cargo-nextest";
-            command = "cargo nextest run --workspace";
-          }
+      devshells = {
+        default = {
+          name = "cli-plugins";
+          motd = ''
+            Welcome to the cli-plugins dev shell. Run `menu` for commands.
+          '';
+          packages = [
+            pkgs.cargo
+            pkgs.cargo-nextest
+            pkgs.clippy
+            pkgs.nixfmt
+            pkgs.rustc
+            pkgs.rustfmt
+          ];
+          commands = [
+            # checks
+            {
+              category = "checks";
+              name = "lint";
+              help = "Run clippy across all targets with warnings denied";
+              command = "cargo clippy --all-targets -- -D warnings";
+            }
+            {
+              category = "checks";
+              name = "tests";
+              help = "Run workspace tests with cargo-nextest";
+              command = "cargo nextest run --workspace";
+            }
 
-          # dependencies
-          {
-            category = "dependencies";
-            name = "update-flake";
-            help = "Update root and dev flake lockfiles";
-            command = "nix flake update && nix flake update --flake ./dev";
-          }
-        ];
+            # dependencies
+            {
+              category = "dependencies";
+              name = "update-flake";
+              help = "Update root and dev flake lockfiles";
+              command = "nix flake update && nix flake update --flake ./dev";
+            }
+          ];
+        };
+
+        # Opt-in structural analysis shell kept separate from devshells.default
+        # so routine direnv activation stays lean.
+        analysis = {
+          name = "cli-plugins-analysis";
+          motd = "cli-plugins-analysis — run 'menu' to list commands.";
+          packages = [
+            pkgs.cargo
+            pkgs.rustc
+          ];
+          commands = [
+            # analysis
+            {
+              category = "analysis";
+              help = "Search code structurally by AST pattern";
+              package = pkgs.ast-grep;
+            }
+            {
+              category = "analysis";
+              help = "Detect unused Cargo dependencies";
+              package = pkgs.cargo-machete;
+            }
+            {
+              category = "analysis";
+              help = "Inspect Rust module trees and dependency graphs";
+              package = pkgs.cargo-modules;
+            }
+            {
+              category = "analysis";
+              help = "Explore Nix derivation and runtime closures";
+              package = pkgs.nix-tree;
+            }
+          ];
+        };
       };
 
       treefmt = {
