@@ -1,0 +1,13 @@
+plugins:
+  credentinel:
+    socket-dir: ~/.credentinel/s
+    gh-socket: gh.sock
+    git-socket: git.sock
+    gh-config-dir: ~/.credentinel/gh
+    placeholder: credentinel-placeholder
+    api-base: http://api.github.com
+    scopes: [standard]
+capabilities:
+  http-transport: [credentinel, none]
+  child-credentials: [credentinel, none]
+  nix-access-token: [credentinel, none]

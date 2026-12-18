@@ -4,6 +4,9 @@
 //! child-process credentials or Nix access tokens never pull in `octocrab`, `hyper`, or `tokio`.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "testing")]
+pub mod testing;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
@@ -42,7 +45,7 @@ pub enum Capability {
 }
 
 /// A plugin's YAML key under `plugins:` (`"env"`, `"secretspec"`, `"credentinel"`, `"none"`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct ProviderId(pub &'static str);
 
 impl fmt::Display for ProviderId {
@@ -52,7 +55,7 @@ impl fmt::Display for ProviderId {
 }
 
 /// Non-empty, single-line reason shown by SecretSpec and stored by Credentinel.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct Reason(String);
 
 impl Reason {
@@ -77,7 +80,8 @@ impl Reason {
 }
 
 /// What a caller asks for when planning authentication.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct AuthRequest {
     /// Required credential scope.
     pub scope: Scope,
@@ -135,7 +139,8 @@ impl fmt::Debug for AuthEnv {
 }
 
 /// Where a SecretSpec manifest came from, for `auth plan` and error text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ManifestSource {
     /// Explicitly configured via YAML, env, or CLI.
     Configured,
@@ -146,7 +151,12 @@ pub enum ManifestSource {
 }
 
 /// Every way a credential can travel. Closed enum by design (no `#[non_exhaustive]`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "kebab-case"
+)]
 pub enum Mechanism {
     /// Use an inherited environment variable's value (`GH_TOKEN`, `GITHUB_TOKEN`).
     EnvVar {
@@ -194,7 +204,8 @@ pub enum Mechanism {
 }
 
 /// A provider's pure decision for one capability and request.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct Plan {
     /// Plugin that produced this plan.
     pub provider: ProviderId,
@@ -207,6 +218,12 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Returns this plan re-tagged for `capability`.
+    #[must_use]
+    pub fn for_capability(self, capability: Capability) -> Self {
+        Self { capability, ..self }
+    }
+
     /// The single transparency line printed by the edge before any prompt or subprocess runs.
     #[must_use]
     pub fn notice(&self, home: Option<&Path>) -> Option<String> {
@@ -241,7 +258,8 @@ impl Plan {
 }
 
 /// Outcome of planning: serve, or step aside for the next provider in the chain.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Planned {
     /// Provider can satisfy the request with this plan.
     Ready(Plan),
@@ -252,6 +270,17 @@ pub enum Planned {
         /// Human-readable reason the plugin stepped aside.
         why: String,
     },
+}
+
+impl Planned {
+    /// Re-tags a [`Planned::Ready`] plan with `capability`, leaving [`Planned::Skip`] unchanged.
+    #[must_use]
+    pub fn for_capability(self, capability: Capability) -> Self {
+        match self {
+            Self::Ready(plan) => Self::Ready(plan.for_capability(capability)),
+            skip @ Self::Skip { .. } => skip,
+        }
+    }
 }
 
 /// A value placed in a child's environment. `Debug` redacts [`EnvValue::Secret`].
@@ -335,7 +364,7 @@ pub struct CommandSpec {
 }
 
 /// Base URL for REST and GraphQL: `https://api.github.com` for TLS, `http://api.github.com` for a socket.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ApiBase(String);
 
 impl ApiBase {
@@ -457,7 +486,8 @@ impl fmt::Debug for NixAccess {
 }
 
 /// A preflight readiness finding; never contains secret material.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct Finding {
     /// Finding severity.
     pub severity: Severity,
@@ -472,7 +502,8 @@ pub struct Finding {
 }
 
 /// Severity level for [`Finding`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Severity {
     /// Informational message.
     Info,
@@ -589,6 +620,29 @@ pub trait TokenResolver {
         env: &AuthEnv,
         fx: &mut dyn Effects,
     ) -> Result<SecretString, AuthError>;
+    /// Plans a token and re-tags any [`Planned::Ready`] outcome with `capability`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError`] on invalid configuration.
+    fn plan_token_for(
+        &self,
+        capability: Capability,
+        req: &AuthRequest,
+        env: &AuthEnv,
+        probe: &dyn Probe,
+    ) -> Result<Planned, AuthError> {
+        self.plan_token(req, env, probe)
+            .map(|planned| planned.for_capability(capability))
+    }
+
+    /// Adapts this resolver to [`NixAccessToken`] targeting `host` via [`TokenNixAccess`].
+    #[must_use]
+    fn as_nix(&self, host: impl Into<String>) -> TokenNixAccess<'_, Self>
+    where
+        Self: Sized,
+    {
+        TokenNixAccess::new(self, host)
+    }
 }
 
 /// An in-process HTTP client's route to GitHub (`octocrab`, `reqwest`).
@@ -795,6 +849,41 @@ impl<'a, T: ?Sized> Chain<'a, T> {
     }
 }
 
+/// Maps a resolved [`TokenResolver`] secret into a child-process [`EnvDelta`].
+///
+/// Any [`TokenResolver`] implementing [`TokenChildEnv`] automatically implements
+/// [`ChildCredentials`] via `cli-auth-traits`, sharing capability re-tagging and
+/// token resolution across token-based plugins.
+pub trait TokenChildEnv: TokenResolver {
+    /// Builds the child [`EnvDelta`] from a resolved token.
+    fn env_for_token(&self, token: SecretString) -> EnvDelta;
+}
+
+impl<R: TokenChildEnv> ChildCredentials for R {
+    fn id(&self) -> ProviderId {
+        TokenResolver::id(self)
+    }
+
+    fn plan_child(
+        &self,
+        req: &AuthRequest,
+        env: &AuthEnv,
+        probe: &dyn Probe,
+    ) -> Result<Planned, AuthError> {
+        self.plan_token_for(Capability::ChildCredentials, req, env, probe)
+    }
+
+    fn child_env(
+        &self,
+        plan: &Plan,
+        env: &AuthEnv,
+        fx: &mut dyn Effects,
+    ) -> Result<EnvDelta, AuthError> {
+        self.resolve_token(plan, env, fx)
+            .map(|token| self.env_for_token(token))
+    }
+}
+
 /// Adapter letting any [`TokenResolver`] serve [`HttpTransport`] over direct TLS bearer auth.
 pub struct TokenTransport<'a, R: ?Sized> {
     /// Underlying token resolver.
@@ -815,14 +904,7 @@ impl<R: TokenResolver + ?Sized> HttpTransport for TokenTransport<'_, R> {
         probe: &dyn Probe,
     ) -> Result<Planned, AuthError> {
         self.resolver
-            .plan_token(req, env, probe)
-            .map(|planned| match planned {
-                Planned::Ready(plan) => Planned::Ready(Plan {
-                    capability: Capability::HttpTransport,
-                    ..plan
-                }),
-                skip @ Planned::Skip { .. } => skip,
-            })
+            .plan_token_for(Capability::HttpTransport, req, env, probe)
     }
 
     fn open_transport(
@@ -837,6 +919,85 @@ impl<R: TokenResolver + ?Sized> HttpTransport for TokenTransport<'_, R> {
                 api_base: self.api_base.clone(),
                 token,
             })
+    }
+}
+
+/// Adapter letting any [`TokenResolver`] serve [`NixAccessToken`] via `NIX_CONFIG` `access-tokens`.
+pub struct TokenNixAccess<'a, R: ?Sized> {
+    /// Underlying token resolver.
+    pub resolver: &'a R,
+    /// Target hostname for `access-tokens = <host>=<token>` (typically `"github.com"`).
+    pub host: String,
+}
+
+impl<'a, R: ?Sized> TokenNixAccess<'a, R> {
+    /// Creates a [`TokenNixAccess`] adapter targeting `host`.
+    #[must_use]
+    pub fn new(resolver: &'a R, host: impl Into<String>) -> Self {
+        Self {
+            resolver,
+            host: host.into(),
+        }
+    }
+
+    /// Creates a [`TokenNixAccess`] adapter targeting `"github.com"`.
+    #[must_use]
+    pub fn github(resolver: &'a R) -> Self {
+        Self::new(resolver, "github.com")
+    }
+}
+
+impl<R: TokenResolver + ?Sized> NixAccessToken for TokenNixAccess<'_, R> {
+    fn id(&self) -> ProviderId {
+        self.resolver.id()
+    }
+
+    fn plan_nix(
+        &self,
+        req: &AuthRequest,
+        env: &AuthEnv,
+        probe: &dyn Probe,
+    ) -> Result<Planned, AuthError> {
+        self.resolver
+            .plan_token_for(Capability::NixAccessToken, req, env, probe)
+    }
+
+    fn nix_access(
+        &self,
+        plan: &Plan,
+        env: &AuthEnv,
+        fx: &mut dyn Effects,
+    ) -> Result<NixAccess, AuthError> {
+        self.resolver
+            .resolve_token(plan, env, fx)
+            .map(|token| NixAccess::AccessToken {
+                host: self.host.clone(),
+                token,
+            })
+    }
+}
+
+impl<R: TokenResolver> NixAccessToken for R {
+    fn id(&self) -> ProviderId {
+        TokenResolver::id(self)
+    }
+
+    fn plan_nix(
+        &self,
+        req: &AuthRequest,
+        env: &AuthEnv,
+        probe: &dyn Probe,
+    ) -> Result<Planned, AuthError> {
+        TokenNixAccess::github(self).plan_nix(req, env, probe)
+    }
+
+    fn nix_access(
+        &self,
+        plan: &Plan,
+        env: &AuthEnv,
+        fx: &mut dyn Effects,
+    ) -> Result<NixAccess, AuthError> {
+        TokenNixAccess::github(self).nix_access(plan, env, fx)
     }
 }
 
@@ -1181,5 +1342,189 @@ mod tests {
             merged.expose_secret(),
             "warn-dirty = false\naccess-tokens = github.com=fresh-token"
         );
+    }
+
+    #[test]
+    fn plan_and_planned_for_capability_retag_ready_and_preserve_skip() {
+        let plan = Plan {
+            provider: ProviderId("env"),
+            capability: Capability::TokenResolver,
+            scope: Scope::Standard,
+            mechanism: Mechanism::EnvVar {
+                name: "GH_TOKEN".to_owned(),
+            },
+        };
+        let retagged = plan.clone().for_capability(Capability::ChildCredentials);
+        assert_eq!(retagged.capability, Capability::ChildCredentials);
+        assert_eq!(retagged.provider, ProviderId("env"));
+
+        let ready = Planned::Ready(plan).for_capability(Capability::NixAccessToken);
+        assert!(matches!(
+            ready,
+            Planned::Ready(Plan {
+                capability: Capability::NixAccessToken,
+                ..
+            })
+        ));
+
+        let skip = Planned::Skip {
+            provider: ProviderId("env"),
+            why: "unset".to_owned(),
+        }
+        .for_capability(Capability::NixAccessToken);
+        assert_eq!(
+            skip,
+            Planned::Skip {
+                provider: ProviderId("env"),
+                why: "unset".to_owned(),
+            }
+        );
+    }
+
+    struct StubResolver;
+
+    impl TokenResolver for StubResolver {
+        fn id(&self) -> ProviderId {
+            ProviderId("stub")
+        }
+
+        fn plan_token(
+            &self,
+            req: &AuthRequest,
+            _env: &AuthEnv,
+            _probe: &dyn Probe,
+        ) -> Result<Planned, AuthError> {
+            Ok(Planned::Ready(Plan {
+                provider: ProviderId("stub"),
+                capability: Capability::TokenResolver,
+                scope: req.scope,
+                mechanism: Mechanism::EnvVar {
+                    name: "STUB_TOKEN".to_owned(),
+                },
+            }))
+        }
+
+        fn resolve_token(
+            &self,
+            _plan: &Plan,
+            _env: &AuthEnv,
+            _fx: &mut dyn Effects,
+        ) -> Result<SecretString, AuthError> {
+            Ok(SecretString::from("stub-secret-value"))
+        }
+    }
+
+    struct NoopEffects;
+
+    impl Probe for NoopEffects {
+        fn read_to_string(&self, _path: &Path) -> Option<String> {
+            None
+        }
+
+        fn is_file(&self, _path: &Path) -> bool {
+            false
+        }
+
+        fn is_socket(&self, _path: &Path) -> bool {
+            false
+        }
+
+        fn command_on_path(&self, _program: &str) -> bool {
+            false
+        }
+    }
+
+    impl Effects for NoopEffects {
+        fn capture(&mut self, _cmd: &CommandSpec) -> Result<SecretString, AuthError> {
+            Err(AuthError::NotFound {
+                program: "noop".to_owned(),
+            })
+        }
+
+        fn notice(&mut self, _line: &str) {}
+
+        fn cached(&mut self, _plan: &Plan) -> Option<SecretString> {
+            None
+        }
+
+        fn remember(&mut self, _plan: &Plan, _secret: &SecretString) {}
+    }
+
+    #[test]
+    fn token_nix_access_adapter_and_blanket_impl_target_hosts() {
+        let resolver = StubResolver;
+        let req = AuthRequest {
+            scope: Scope::Standard,
+            reason: Reason::new("update flake lock").unwrap(),
+        };
+        let env = AuthEnv::default();
+        let mut fx = NoopEffects;
+
+        let Planned::Ready(default_plan) = resolver.plan_nix(&req, &env, &fx).unwrap() else {
+            panic!("expected Ready");
+        };
+        assert_eq!(default_plan.capability, Capability::NixAccessToken);
+        let NixAccess::AccessToken { host, token } =
+            resolver.nix_access(&default_plan, &env, &mut fx).unwrap()
+        else {
+            panic!("expected AccessToken");
+        };
+        assert_eq!(host, "github.com");
+        assert_eq!(token.expose_secret(), "stub-secret-value");
+
+        let enterprise = TokenNixAccess::new(&resolver, "ghe.example.com");
+        let Planned::Ready(custom_plan) = enterprise.plan_nix(&req, &env, &fx).unwrap() else {
+            panic!("expected Ready");
+        };
+        let NixAccess::AccessToken { host, token } =
+            enterprise.nix_access(&custom_plan, &env, &mut fx).unwrap()
+        else {
+            panic!("expected AccessToken");
+        };
+        assert_eq!(host, "ghe.example.com");
+        assert_eq!(token.expose_secret(), "stub-secret-value");
+    }
+
+    #[test]
+    fn non_secret_metadata_types_serialize_cleanly_to_json() {
+        let plan = Plan {
+            provider: ProviderId("credentinel"),
+            capability: Capability::HttpTransport,
+            scope: Scope::Standard,
+            mechanism: Mechanism::UnixSocketProxy {
+                gh_socket: PathBuf::from("/run/credentinel/gh.sock"),
+                git_socket: Some(PathBuf::from("/run/credentinel/git.sock")),
+                gh_config_dir: PathBuf::from("/home/tester/.credentinel/gh"),
+                placeholder: "credentinel-placeholder".to_owned(),
+            },
+        };
+        let ready_json = serde_json::to_value(Planned::Ready(plan)).unwrap();
+        assert_eq!(ready_json["ready"]["provider"], "credentinel");
+        assert_eq!(ready_json["ready"]["capability"], "http-transport");
+        assert_eq!(ready_json["ready"]["scope"], "standard");
+        assert_eq!(
+            ready_json["ready"]["mechanism"]["kind"],
+            "unix-socket-proxy"
+        );
+        assert_eq!(
+            ready_json["ready"]["mechanism"]["gh-socket"],
+            "/run/credentinel/gh.sock"
+        );
+
+        let finding = Finding {
+            severity: Severity::Blocking,
+            provider: ProviderId("secretspec"),
+            capability: Capability::CommandElevator,
+            message: "manifest missing".to_owned(),
+            remedy: Some("create manifest".to_owned()),
+        };
+        let finding_json = serde_json::to_value(&finding).unwrap();
+        assert_eq!(finding_json["severity"], "blocking");
+        assert_eq!(finding_json["provider"], "secretspec");
+        assert_eq!(finding_json["capability"], "command-elevator");
+        assert_eq!(finding_json["remedy"], "create manifest");
+
+        let source_json = serde_json::to_value(ManifestSource::ProjectDiscovery).unwrap();
+        assert_eq!(source_json, "project-discovery");
     }
 }

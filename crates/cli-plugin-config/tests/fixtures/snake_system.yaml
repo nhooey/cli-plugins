@@ -1,0 +1,5 @@
+server:
+  bind_host: 0.0.0.0
+storage:
+  max_connections: 32
+  db_path: /etc/example/system.db

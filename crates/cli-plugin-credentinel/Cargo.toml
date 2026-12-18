@@ -1,0 +1,19 @@
+[package]
+name = "cli-plugin-credentinel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-secret Unix-socket proxy authentication plugin for Credentinel"
+
+[lints]
+workspace = true
+
+[dependencies]
+cli-auth-traits.workspace = true
+cli-plugin-config.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+cli-auth-traits = { workspace = true, features = ["testing"] }
+serde_json = "1"

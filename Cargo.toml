@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/cli-plugin-config",
     "crates/cli-auth-traits",
+    "crates/cli-plugin-credentinel",
     "crates/cli-plugin-env",
     "crates/cli-plugin-secretspec",
     "crates/cli-auth-octocrab",
@@ -38,6 +39,7 @@ exit = "deny"
 cli-auth-octocrab = { path = "crates/cli-auth-octocrab" }
 cli-auth-traits = { path = "crates/cli-auth-traits" }
 cli-plugin-config = { path = "crates/cli-plugin-config" }
+cli-plugin-credentinel = { path = "crates/cli-plugin-credentinel" }
 cli-plugin-env = { path = "crates/cli-plugin-env" }
 cli-plugin-secretspec = { path = "crates/cli-plugin-secretspec" }
 etcetera = "0.8"

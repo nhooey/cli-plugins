@@ -1,9 +1,10 @@
 //! Layered XDG YAML configuration facade over [`figment`], [`etcetera`], and [`serde_yaml_ng`].
 //!
-//! Enforces 5-layer precedence (`defaults` -> `user` -> `project` -> `APP__SEG__KEY` env ->
-//! repeatable `--set key.path=yaml_value`), strict YAML hygiene (rejecting duplicate mapping keys
-//! and multi-document streams), GitHub token-prefix rejection, project/plan trust-boundary
-//! filtering, and per-key provenance rendering for `config show`.
+//! Enforces 6-layer precedence (`defaults` -> `system` -> `user` -> `project` ->
+//! `APP__SEG__KEY` env -> repeatable `--set key.path=yaml_value`), strict YAML hygiene (rejecting
+//! duplicate mapping keys and multi-document streams), GitHub token-prefix rejection,
+//! project/plan trust-boundary filtering, configurable environment key casing (`kebab-case` or
+//! `snake_case`), and per-key provenance rendering for `config show`.
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -14,6 +15,7 @@ use etcetera::base_strategy::{BaseStrategy, Xdg};
 use figment::value::{Dict, Map, Tag, Value};
 use figment::{Error as FigmentError, Figment, Metadata, Profile, Provider};
 use serde::de::{DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// GitHub token prefixes forbidden inside YAML configuration files.
@@ -104,6 +106,28 @@ pub struct NamedYaml<'a> {
     pub yaml: &'a str,
 }
 
+/// Key casing convention applied when translating `<APP>__<SEG>__<KEY>` environment variables
+/// into nested configuration paths.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EnvKeyCase {
+    /// Translate underscores inside each segment to hyphens (for example `REJECT_VALUES` -> `reject-values`).
+    #[default]
+    KebabCase,
+    /// Preserve underscores inside each segment in lowercase (for example `DB_PATH` -> `db_path`).
+    SnakeCase,
+}
+
+impl EnvKeyCase {
+    fn format_segment(self, segment: &str) -> String {
+        let lower = segment.to_ascii_lowercase();
+        match self {
+            Self::KebabCase => lower.replace('_', "-"),
+            Self::SnakeCase => lower,
+        }
+    }
+}
+
 /// Pure inputs for [`load_from`], keeping unit tests free of host filesystem or `std::env` state.
 #[derive(Debug, Clone)]
 pub struct LoadSpec<'a> {
@@ -111,21 +135,26 @@ pub struct LoadSpec<'a> {
     pub app_name: &'a str,
     /// Embedded defaults YAML (layer 1, lowest precedence).
     pub defaults_yaml: &'a str,
-    /// Optional user YAML (layer 2).
+    /// Optional system YAML (layer 2, overrides defaults and is overridden by user YAML).
+    pub system_yaml: Option<NamedYaml<'a>>,
+    /// Optional user YAML (layer 3).
     pub user_yaml: Option<NamedYaml<'a>>,
-    /// Optional project or plan YAML (layer 3; subject to trust-boundary filtering).
+    /// Optional project or plan YAML (layer 4; subject to trust-boundary filtering).
     pub project_yaml: Option<NamedYaml<'a>>,
-    /// Snapshot of environment variables (layer 4).
+    /// Snapshot of environment variables (layer 5).
     pub env_vars: &'a BTreeMap<String, String>,
-    /// Repeatable `--set key.path=yaml_value` CLI overrides (layer 5, highest precedence).
+    /// Repeatable `--set key.path=yaml_value` CLI overrides (layer 6, highest precedence).
     pub cli_sets: &'a [String],
     /// Whether to enforce the project/plan trust boundary on `project_yaml` (default: `true`).
     pub enforce_project_trust_boundary: bool,
+    /// Key casing used when mapping `<APP>__<SEG>__<KEY>` environment variables
+    /// (default: [`EnvKeyCase::KebabCase`]).
+    pub env_key_case: EnvKeyCase,
 }
 
 impl<'a> LoadSpec<'a> {
     /// Constructs a [`LoadSpec`] with defaults, env map, and CLI overrides, with project trust
-    /// boundary enforcement enabled.
+    /// boundary enforcement enabled and [`EnvKeyCase::KebabCase`] environment mapping.
     #[must_use]
     pub fn new(
         app_name: &'a str,
@@ -136,12 +165,42 @@ impl<'a> LoadSpec<'a> {
         Self {
             app_name,
             defaults_yaml,
+            system_yaml: None,
             user_yaml: None,
             project_yaml: None,
             env_vars,
             cli_sets,
             enforce_project_trust_boundary: true,
+            env_key_case: EnvKeyCase::KebabCase,
         }
+    }
+
+    /// Sets the optional system configuration layer (between defaults and user YAML).
+    #[must_use]
+    pub fn with_system_yaml(mut self, system_yaml: NamedYaml<'a>) -> Self {
+        self.system_yaml = Some(system_yaml);
+        self
+    }
+
+    /// Sets the optional user configuration layer.
+    #[must_use]
+    pub fn with_user_yaml(mut self, user_yaml: NamedYaml<'a>) -> Self {
+        self.user_yaml = Some(user_yaml);
+        self
+    }
+
+    /// Sets the optional project or plan configuration layer.
+    #[must_use]
+    pub fn with_project_yaml(mut self, project_yaml: NamedYaml<'a>) -> Self {
+        self.project_yaml = Some(project_yaml);
+        self
+    }
+
+    /// Sets the key casing applied to `<APP>__<SEG>__<KEY>` environment variables.
+    #[must_use]
+    pub fn with_env_key_case(mut self, env_key_case: EnvKeyCase) -> Self {
+        self.env_key_case = env_key_case;
+        self
     }
 }
 
@@ -198,7 +257,10 @@ pub fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// Pure 5-layer configuration loader for deterministic testing and library composition.
+/// Pure 6-layer configuration loader for deterministic testing and library composition.
+///
+/// Precedence order (lowest to highest): `defaults_yaml` -> `system_yaml` -> `user_yaml` ->
+/// `project_yaml` -> `<APP>__<SEG>__<KEY>` environment variables -> repeatable `--set` overrides.
 ///
 /// # Errors
 /// Returns [`ConfigError`] on invalid YAML, duplicate keys, multi-document streams, embedded
@@ -209,6 +271,12 @@ pub fn load_from<T: DeserializeOwned>(spec: &LoadSpec<'_>) -> Result<Loaded<T>, 
     check_no_secrets("defaults", &defaults_dict)?;
 
     let mut figment = Figment::new().merge(DictProvider::new("defaults", defaults_dict));
+
+    if let Some(system) = spec.system_yaml {
+        let system_dict = parse_strict_yaml_dict(system.label, system.yaml)?;
+        check_no_secrets(system.label, &system_dict)?;
+        figment = figment.merge(DictProvider::new(system.label, system_dict));
+    }
 
     if let Some(user) = spec.user_yaml {
         let user_dict = parse_strict_yaml_dict(user.label, user.yaml)?;
@@ -234,7 +302,7 @@ pub fn load_from<T: DeserializeOwned>(spec: &LoadSpec<'_>) -> Result<Loaded<T>, 
             let segments: Vec<String> = remainder
                 .split("__")
                 .filter(|seg| !seg.is_empty())
-                .map(|seg| seg.to_ascii_lowercase().replace('_', "-"))
+                .map(|seg| spec.env_key_case.format_segment(seg))
                 .collect();
             if segments.is_empty() {
                 continue;
@@ -969,18 +1037,207 @@ capabilities:
 
     #[test]
     fn expand_tilde_handles_home_prefix() {
-        let home = Path::new("/Users/example");
+        let home = Path::new("/home/example");
         assert_eq!(
             expand_tilde("~/.config/secretspec/github.toml", Some(home)),
-            PathBuf::from("/Users/example/.config/secretspec/github.toml")
+            PathBuf::from("/home/example/.config/secretspec/github.toml")
         );
         assert_eq!(
             expand_tilde("~", Some(home)),
-            PathBuf::from("/Users/example")
+            PathBuf::from("/home/example")
         );
         assert_eq!(
             expand_tilde("/abs/path.toml", Some(home)),
             PathBuf::from("/abs/path.toml")
         );
+    }
+
+    const KEBAB_SYSTEM: &str = include_str!("../tests/fixtures/kebab_system.yaml");
+    const SNAKE_DEFAULTS: &str = include_str!("../tests/fixtures/snake_defaults.yaml");
+    const SNAKE_SYSTEM: &str = include_str!("../tests/fixtures/snake_system.yaml");
+    const SNAKE_USER: &str = include_str!("../tests/fixtures/snake_user.yaml");
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    struct SnakeConfig {
+        server: SnakeServer,
+        storage: SnakeStorage,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    struct SnakeServer {
+        bind_host: String,
+        listen_port: u16,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    struct SnakeStorage {
+        max_connections: u32,
+        db_path: String,
+    }
+
+    #[test]
+    fn six_layer_precedence_places_system_between_defaults_and_user() {
+        let env = BTreeMap::from([(
+            "GIT_MARSHAL__PLUGINS__ENV__REJECT_VALUES".to_owned(),
+            "[env-placeholder]".to_owned(),
+        )]);
+        let cli = vec!["plugins.secretspec.secret=CLI_TOKEN".to_owned()];
+        let spec = LoadSpec::new("git-marshal", DEFAULTS, &env, &cli)
+            .with_system_yaml(NamedYaml {
+                label: "system: /etc/git-marshal/config.yaml",
+                yaml: KEBAB_SYSTEM,
+            })
+            .with_user_yaml(NamedYaml {
+                label: "user: ~/.config/git-marshal/config.yaml",
+                yaml: "plugins:\n  secretspec:\n    profile: user-profile\n",
+            })
+            .with_project_yaml(NamedYaml {
+                label: "project: .git-marshal.yaml",
+                yaml: "plugins:\n  secretspec:\n    secret: PROJECT_TOKEN\n",
+            });
+
+        let loaded: Loaded<SampleConfig> = load_from(&spec).unwrap();
+        // Defaults still supply untouched keys.
+        assert_eq!(
+            loaded.provenance("plugins.env.variables").as_deref(),
+            Some("defaults")
+        );
+        // System layer overrides defaults and is allowed to configure trust-granting keys.
+        assert_eq!(
+            loaded.value.capabilities.http_transport,
+            vec!["credentinel".to_owned(), "secretspec".to_owned()]
+        );
+        assert_eq!(
+            loaded.provenance("capabilities.http-transport").as_deref(),
+            Some("system: /etc/git-marshal/config.yaml")
+        );
+        assert_eq!(
+            loaded.value.plugins.secretspec.file.as_deref(),
+            Some("/etc/secretspec/github.toml")
+        );
+        assert_eq!(
+            loaded.provenance("plugins.secretspec.file").as_deref(),
+            Some("system: /etc/git-marshal/config.yaml")
+        );
+        // User layer overrides system layer.
+        assert_eq!(loaded.value.plugins.secretspec.profile, "user-profile");
+        assert_eq!(
+            loaded.provenance("plugins.secretspec.profile").as_deref(),
+            Some("user: ~/.config/git-marshal/config.yaml")
+        );
+        // Env layer maps underscores to kebab-case by default and overrides system/user.
+        assert_eq!(
+            loaded.value.plugins.env.reject_values,
+            vec!["env-placeholder".to_owned()]
+        );
+        assert_eq!(
+            loaded.provenance("plugins.env.reject-values").as_deref(),
+            Some("env: GIT_MARSHAL__PLUGINS__ENV__REJECT_VALUES")
+        );
+        // CLI overrides project layer.
+        assert_eq!(loaded.value.plugins.secretspec.secret, "CLI_TOKEN");
+        assert_eq!(
+            loaded.provenance("plugins.secretspec.secret").as_deref(),
+            Some("cli: --set")
+        );
+
+        let rendered = loaded.render_annotated_yaml().unwrap();
+        assert!(rendered.contains("# system: /etc/git-marshal/config.yaml"));
+        assert!(rendered.contains("# user: ~/.config/git-marshal/config.yaml"));
+    }
+
+    #[test]
+    fn system_yaml_enforces_strict_yaml_and_secret_scanning() {
+        let env = BTreeMap::new();
+        let dup_spec =
+            LoadSpec::new("git-marshal", DEFAULTS, &env, &[]).with_system_yaml(NamedYaml {
+                label: "system: /etc/git-marshal/config.yaml",
+                yaml: "plugins:\n  secretspec:\n    profile: a\n    profile: b\n",
+            });
+        assert!(matches!(
+            load_from::<SampleConfig>(&dup_spec).unwrap_err(),
+            ConfigError::DuplicateKey { .. }
+        ));
+
+        let secret_spec =
+            LoadSpec::new("git-marshal", DEFAULTS, &env, &[]).with_system_yaml(NamedYaml {
+                label: "system: /etc/git-marshal/config.yaml",
+                yaml: "plugins:\n  secretspec:\n    secret: ghp_systemsecret999\n",
+            });
+        let err = load_from::<SampleConfig>(&secret_spec).unwrap_err();
+        assert!(matches!(err, ConfigError::SecretDetected { .. }));
+        assert!(!err.to_string().contains("systemsecret999"));
+    }
+
+    #[test]
+    fn env_key_case_snake_case_maps_env_vars_and_merges_with_system_and_user() {
+        let env = BTreeMap::from([
+            (
+                "EXAMPLE_APP__SERVER__LISTEN_PORT".to_owned(),
+                "9090".to_owned(),
+            ),
+            (
+                "EXAMPLE_APP__STORAGE__MAX_CONNECTIONS".to_owned(),
+                "64".to_owned(),
+            ),
+        ]);
+        let cli = vec!["storage.max_connections=128".to_owned()];
+        let spec = LoadSpec::new("example-app", SNAKE_DEFAULTS, &env, &cli)
+            .with_system_yaml(NamedYaml {
+                label: "system: /etc/example-app/config.yaml",
+                yaml: SNAKE_SYSTEM,
+            })
+            .with_user_yaml(NamedYaml {
+                label: "user: ~/.config/example-app/config.yaml",
+                yaml: SNAKE_USER,
+            })
+            .with_env_key_case(EnvKeyCase::SnakeCase);
+
+        let loaded: Loaded<SnakeConfig> = load_from(&spec).unwrap();
+        // System overrides default `bind_host`.
+        assert_eq!(loaded.value.server.bind_host, "0.0.0.0");
+        assert_eq!(
+            loaded.provenance("server.bind_host").as_deref(),
+            Some("system: /etc/example-app/config.yaml")
+        );
+        // User overrides system `db_path`.
+        assert_eq!(
+            loaded.value.storage.db_path,
+            "/home/tester/.local/state/example/user.db"
+        );
+        assert_eq!(
+            loaded.provenance("storage.db_path").as_deref(),
+            Some("user: ~/.config/example-app/config.yaml")
+        );
+        // SnakeCase env overrides default `listen_port`.
+        assert_eq!(loaded.value.server.listen_port, 9090);
+        assert_eq!(
+            loaded.provenance("server.listen_port").as_deref(),
+            Some("env: EXAMPLE_APP__SERVER__LISTEN_PORT")
+        );
+        // CLI overrides SnakeCase env for `max_connections`.
+        assert_eq!(loaded.value.storage.max_connections, 128);
+        assert_eq!(
+            loaded.provenance("storage.max_connections").as_deref(),
+            Some("cli: --set")
+        );
+    }
+
+    #[test]
+    fn default_kebab_case_rejects_snake_case_schema_env_keys() {
+        let env = BTreeMap::from([(
+            "EXAMPLE_APP__SERVER__LISTEN_PORT".to_owned(),
+            "9090".to_owned(),
+        )]);
+        let spec = LoadSpec::new("example-app", SNAKE_DEFAULTS, &env, &[]);
+        // Default EnvKeyCase::KebabCase translates LISTEN_PORT -> listen-port, rejected by deny_unknown_fields.
+        assert_eq!(spec.env_key_case, EnvKeyCase::KebabCase);
+        assert!(matches!(
+            load_from::<SnakeConfig>(&spec).unwrap_err(),
+            ConfigError::Extract(_)
+        ));
     }
 }
