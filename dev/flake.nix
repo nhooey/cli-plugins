@@ -14,6 +14,14 @@
       url = "github:numtide/devshell";
       inputs.nixpkgs.follows = "dev-nixpkgs";
     };
+    nix-dev-modules = {
+      url = "github:nhooey/nix-dev-modules";
+      inputs = {
+        nixpkgs.follows = "dev-nixpkgs";
+        flake-parts.follows = "dev-flake-parts";
+        systems.follows = "dev-systems";
+      };
+    };
     treefmt-nix = {
       url = "github:numtide/treefmt-nix";
       inputs.nixpkgs.follows = "dev-nixpkgs";
