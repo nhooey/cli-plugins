@@ -6,9 +6,9 @@
 #![forbid(unsafe_code)]
 
 use cli_auth_traits::{
-    ApiBase, AuthEnv, AuthError, AuthPreflight, AuthRequest, Capability, ChildCredentials, Effects,
-    EnvDelta, Finding, Mechanism, NixAccess, NixAccessToken, Plan, Planned, Probe, ProviderId,
-    Scope, Severity, TokenResolver, TokenTransport,
+    ApiBase, AuthEnv, AuthError, AuthPreflight, AuthRequest, Capability, Effects, EnvDelta,
+    Finding, Mechanism, Plan, Planned, Probe, ProviderId, Scope, Severity, TokenChildEnv,
+    TokenResolver, TokenTransport,
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -179,71 +179,10 @@ impl TokenResolver for EnvPlugin {
     }
 }
 
-impl ChildCredentials for EnvPlugin {
-    fn id(&self) -> ProviderId {
-        Self::ID
-    }
-
-    fn plan_child(
-        &self,
-        req: &AuthRequest,
-        env: &AuthEnv,
-        probe: &dyn Probe,
-    ) -> Result<Planned, AuthError> {
-        self.plan_token(req, env, probe)
-            .map(|planned| match planned {
-                Planned::Ready(plan) => Planned::Ready(Plan {
-                    capability: Capability::ChildCredentials,
-                    ..plan
-                }),
-                skip @ Planned::Skip { .. } => skip,
-            })
-    }
-
-    fn child_env(
-        &self,
-        plan: &Plan,
-        env: &AuthEnv,
-        fx: &mut dyn Effects,
-    ) -> Result<EnvDelta, AuthError> {
-        // Verify the planned env var still resolves, then leave the inherited environment as-is.
-        let _token = self.resolve_token(plan, env, fx)?;
-        Ok(EnvDelta::default())
-    }
-}
-
-impl NixAccessToken for EnvPlugin {
-    fn id(&self) -> ProviderId {
-        Self::ID
-    }
-
-    fn plan_nix(
-        &self,
-        req: &AuthRequest,
-        env: &AuthEnv,
-        probe: &dyn Probe,
-    ) -> Result<Planned, AuthError> {
-        self.plan_token(req, env, probe)
-            .map(|planned| match planned {
-                Planned::Ready(plan) => Planned::Ready(Plan {
-                    capability: Capability::NixAccessToken,
-                    ..plan
-                }),
-                skip @ Planned::Skip { .. } => skip,
-            })
-    }
-
-    fn nix_access(
-        &self,
-        plan: &Plan,
-        env: &AuthEnv,
-        fx: &mut dyn Effects,
-    ) -> Result<NixAccess, AuthError> {
-        let token = self.resolve_token(plan, env, fx)?;
-        Ok(NixAccess::AccessToken {
-            host: "github.com".to_owned(),
-            token,
-        })
+impl TokenChildEnv for EnvPlugin {
+    fn env_for_token(&self, _token: SecretString) -> EnvDelta {
+        // Inherited env var already resolves; leave the child environment as-is.
+        EnvDelta::default()
     }
 }
 

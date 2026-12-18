@@ -1,16 +1,17 @@
-//! Comprehensive parity test suite covering both `git-marshal` and `nix-flake-bump-cascade`
-//! authentication behaviors across `cli-auth-traits`, `cli-plugin-env`, and `cli-plugin-secretspec`.
+//! Comprehensive parity test suite covering authentication behaviors across
+//! `cli-auth-traits`, `cli-plugin-env`, and `cli-plugin-secretspec`.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use cli_auth_traits::testing::{EffectEvent, FakeEffects};
 use cli_auth_traits::{
     ApiBase, AuthEnv, AuthError, AuthPreflight, AuthRequest, Capability, Chain, ChildCredentials,
-    CommandElevator, CommandSpec, Effects, EnvDelta, HttpTransport, ManifestSource, Mechanism,
-    NixAccess, NixAccessToken, NonePlugin, Plan, Planned, Probe, ProviderId, Reason, Scope,
-    Severity, TokenResolver, TransportSpec, nix_env,
+    CommandElevator, CommandSpec, EnvDelta, HttpTransport, ManifestSource, Mechanism, NixAccess,
+    NixAccessToken, NonePlugin, Plan, Planned, ProviderId, Reason, Scope, Severity, TokenResolver,
+    TransportSpec, nix_env,
 };
 use cli_plugin_env::{EnvPlugin, EnvPluginConfig};
 use cli_plugin_secretspec::{
@@ -18,90 +19,10 @@ use cli_plugin_secretspec::{
 };
 use secrecy::{ExposeSecret, SecretString};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Event {
-    Notice(String),
-    Capture(Vec<String>),
-}
-
-struct FakeEffects {
-    files: BTreeMap<PathBuf, String>,
-    path_commands: BTreeSet<String>,
-    capture_response: Result<String, String>,
-    cache: BTreeMap<Plan, SecretString>,
-    events: Vec<Event>,
-}
-
-impl FakeEffects {
-    fn new() -> Self {
-        let mut path_commands = BTreeSet::new();
-        path_commands.insert("secretspec".to_owned());
-        Self {
-            files: BTreeMap::new(),
-            path_commands,
-            capture_response: Ok("secret-from-secretspec\n".to_owned()),
-            cache: BTreeMap::new(),
-            events: Vec::new(),
-        }
-    }
-
-    fn with_file(mut self, path: impl Into<PathBuf>, contents: impl Into<String>) -> Self {
-        self.files.insert(path.into(), contents.into());
-        self
-    }
-
-    fn capture_count(&self) -> usize {
-        self.events
-            .iter()
-            .filter(|e| matches!(e, Event::Capture(_)))
-            .count()
-    }
-}
-
-impl Probe for FakeEffects {
-    fn read_to_string(&self, path: &Path) -> Option<String> {
-        self.files.get(path).cloned()
-    }
-
-    fn is_file(&self, path: &Path) -> bool {
-        self.files.contains_key(path)
-    }
-
-    fn is_socket(&self, _path: &Path) -> bool {
-        false
-    }
-
-    fn command_on_path(&self, program: &str) -> bool {
-        self.path_commands.contains(program)
-    }
-}
-
-impl Effects for FakeEffects {
-    fn capture(&mut self, cmd: &CommandSpec) -> Result<SecretString, AuthError> {
-        let mut argv = vec![cmd.program.to_string_lossy().into_owned()];
-        argv.extend(cmd.args.iter().map(|a| a.to_string_lossy().into_owned()));
-        self.events.push(Event::Capture(argv));
-        match &self.capture_response {
-            Ok(out) => Ok(SecretString::from(out.clone())),
-            Err(stderr) => Err(AuthError::Failed {
-                program: cmd.program.to_string_lossy().into_owned(),
-                exit: "1".to_owned(),
-                stderr: stderr.clone(),
-            }),
-        }
-    }
-
-    fn notice(&mut self, line: &str) {
-        self.events.push(Event::Notice(line.to_owned()));
-    }
-
-    fn cached(&mut self, plan: &Plan) -> Option<SecretString> {
-        self.cache.get(plan).cloned()
-    }
-
-    fn remember(&mut self, plan: &Plan, secret: &SecretString) {
-        self.cache.insert(plan.clone(), secret.clone());
-    }
+fn fx_with_secretspec() -> FakeEffects {
+    FakeEffects::new()
+        .with_command("secretspec")
+        .with_capture_ok("secret-from-secretspec\n")
 }
 
 fn std_req() -> AuthRequest {
@@ -121,10 +42,41 @@ fn merge_req() -> AuthRequest {
 fn base_env() -> AuthEnv {
     AuthEnv {
         vars: BTreeMap::new(),
-        home: Some(PathBuf::from("/Users/tester")),
-        xdg_config_home: Some(PathBuf::from("/Users/tester/.config")),
+        home: Some(PathBuf::from("/home/tester")),
+        xdg_config_home: Some(PathBuf::from("/home/tester/.config")),
         project_root: Some(PathBuf::from("/work/repo")),
     }
+}
+
+fn expect_ready(planned: Planned) -> Plan {
+    let Planned::Ready(plan) = planned else {
+        panic!("expected Planned::Ready, got {planned:?}");
+    };
+    plan
+}
+
+fn expect_env_var_plan(plugin: &EnvPlugin, env: &AuthEnv, fx: &FakeEffects) -> (Plan, String) {
+    let plan = expect_ready(plugin.plan_token(&std_req(), env, fx).unwrap());
+    let Mechanism::EnvVar { ref name } = plan.mechanism else {
+        panic!("expected EnvVar, got {:?}", plan.mechanism);
+    };
+    let name = name.clone();
+    (plan, name)
+}
+
+fn expect_secretspec_get(planned: Planned) -> (PathBuf, String, String, Reason, ManifestSource) {
+    let plan = expect_ready(planned);
+    let Mechanism::SecretSpecGet {
+        file,
+        profile,
+        secret,
+        reason,
+        source,
+    } = plan.mechanism
+    else {
+        panic!("expected SecretSpecGet, got {:?}", plan.mechanism);
+    };
+    (file, profile, secret, reason, source)
 }
 
 const VALID_MANIFEST: &str = r"
@@ -149,17 +101,10 @@ fn case_01_env_gh_token_wins_over_github_token() {
     let mut env = base_env();
     env.vars.insert("GH_TOKEN".into(), "tok-gh".into());
     env.vars.insert("GITHUB_TOKEN".into(), "tok-github".into());
-    let mut fx = FakeEffects::new();
+    let mut fx = fx_with_secretspec();
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    assert_eq!(
-        plan.mechanism,
-        Mechanism::EnvVar {
-            name: "GH_TOKEN".into()
-        }
-    );
+    let (plan, name) = expect_env_var_plan(&plugin, &env, &fx);
+    assert_eq!(name, "GH_TOKEN");
     let tok = plugin.resolve_token(&plan, &env, &mut fx).unwrap();
     assert_eq!(tok.expose_secret(), "tok-gh");
 }
@@ -169,17 +114,10 @@ fn case_02_env_github_token_used_when_gh_token_unset() {
     let plugin = EnvPlugin::default();
     let mut env = base_env();
     env.vars.insert("GITHUB_TOKEN".into(), "tok-github".into());
-    let mut fx = FakeEffects::new();
+    let mut fx = fx_with_secretspec();
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    assert_eq!(
-        plan.mechanism,
-        Mechanism::EnvVar {
-            name: "GITHUB_TOKEN".into()
-        }
-    );
+    let (plan, name) = expect_env_var_plan(&plugin, &env, &fx);
+    assert_eq!(name, "GITHUB_TOKEN");
     assert_eq!(
         plugin
             .resolve_token(&plan, &env, &mut fx)
@@ -195,17 +133,10 @@ fn case_03_env_skips_blank_gh_token_and_uses_github_token() {
     let mut env = base_env();
     env.vars.insert("GH_TOKEN".into(), "   ".into());
     env.vars.insert("GITHUB_TOKEN".into(), "tok-github".into());
-    let fx = FakeEffects::new();
+    let fx = fx_with_secretspec();
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    assert_eq!(
-        plan.mechanism,
-        Mechanism::EnvVar {
-            name: "GITHUB_TOKEN".into()
-        }
-    );
+    let (_plan, name) = expect_env_var_plan(&plugin, &env, &fx);
+    assert_eq!(name, "GITHUB_TOKEN");
 }
 
 #[test]
@@ -214,7 +145,7 @@ fn case_04_env_skips_when_all_vars_blank_or_unset() {
     let mut env = base_env();
     env.vars.insert("GH_TOKEN".into(), String::new());
     env.vars.insert("GITHUB_TOKEN".into(), "\t".into());
-    let fx = FakeEffects::new();
+    let fx = fx_with_secretspec();
 
     assert!(matches!(
         plugin.plan_token(&std_req(), &env, &fx).unwrap(),
@@ -232,17 +163,10 @@ fn case_05_env_skips_credentinel_placeholder_in_gh_token_and_uses_github_token()
     env.vars
         .insert("GH_TOKEN".into(), "credentinel-placeholder".into());
     env.vars.insert("GITHUB_TOKEN".into(), "real-tok".into());
-    let fx = FakeEffects::new();
+    let fx = fx_with_secretspec();
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    assert_eq!(
-        plan.mechanism,
-        Mechanism::EnvVar {
-            name: "GITHUB_TOKEN".into()
-        }
-    );
+    let (_plan, name) = expect_env_var_plan(&plugin, &env, &fx);
+    assert_eq!(name, "GITHUB_TOKEN");
 }
 
 #[test]
@@ -252,7 +176,7 @@ fn case_06_env_skips_credentinel_placeholder_and_falls_back_to_secretspec() {
     let mut env = base_env();
     env.vars
         .insert("GH_TOKEN".into(), "credentinel-placeholder".into());
-    let fx = FakeEffects::new().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
+    let fx = fx_with_secretspec().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
 
     let chain = Chain::<dyn TokenResolver> {
         capability: Capability::TokenResolver,
@@ -272,7 +196,7 @@ fn case_07_env_skips_when_both_vars_are_placeholders() {
         .insert("GH_TOKEN".into(), "credentinel-placeholder".into());
     env.vars
         .insert("GITHUB_TOKEN".into(), "credentinel-placeholder".into());
-    let fx = FakeEffects::new();
+    let fx = fx_with_secretspec();
 
     let Planned::Skip { why, .. } = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
         panic!("expected Skip");
@@ -286,7 +210,7 @@ fn case_08_env_preflight_warns_on_placeholder_value() {
     let mut env = base_env();
     env.vars
         .insert("GH_TOKEN".into(), "credentinel-placeholder".into());
-    let fx = FakeEffects::new();
+    let fx = fx_with_secretspec();
 
     let findings = plugin.preflight(&[(Capability::HttpTransport, Scope::Standard)], &env, &fx);
     assert_eq!(findings.len(), 1);
@@ -300,7 +224,7 @@ fn case_09_env_merge_scope_always_skips_env_tokens() {
     let mut env = base_env();
     env.vars.insert("GH_TOKEN".into(), "tok-gh".into());
     env.vars.insert("GITHUB_TOKEN".into(), "tok-github".into());
-    let fx = FakeEffects::new();
+    let fx = fx_with_secretspec();
 
     let Planned::Skip { why, .. } = plugin.plan_token(&merge_req(), &env, &fx).unwrap() else {
         panic!("expected Skip for Merge scope");
@@ -317,17 +241,10 @@ fn case_10_env_custom_variable_order_respected() {
     let mut env = base_env();
     env.vars.insert("GH_TOKEN".into(), "gh".into());
     env.vars.insert("CUSTOM_TOKEN".into(), "custom".into());
-    let fx = FakeEffects::new();
+    let fx = fx_with_secretspec();
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    assert_eq!(
-        plan.mechanism,
-        Mechanism::EnvVar {
-            name: "CUSTOM_TOKEN".into()
-        }
-    );
+    let (_plan, name) = expect_env_var_plan(&plugin, &env, &fx);
+    assert_eq!(name, "CUSTOM_TOKEN");
 }
 
 #[test]
@@ -339,7 +256,7 @@ fn case_11_env_custom_reject_values_respected() {
     let mut env = base_env();
     env.vars
         .insert("GH_TOKEN".into(), "dummy-placeholder".into());
-    let fx = FakeEffects::new();
+    let fx = fx_with_secretspec();
 
     assert!(matches!(
         plugin.plan_token(&std_req(), &env, &fx).unwrap(),
@@ -352,11 +269,9 @@ fn case_12_env_child_credentials_leaves_env_as_is() {
     let plugin = EnvPlugin::default();
     let mut env = base_env();
     env.vars.insert("GH_TOKEN".into(), "real-token".into());
-    let mut fx = FakeEffects::new();
+    let mut fx = fx_with_secretspec();
 
-    let Planned::Ready(plan) = plugin.plan_child(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
+    let plan = expect_ready(plugin.plan_child(&std_req(), &env, &fx).unwrap());
     let delta = plugin.child_env(&plan, &env, &mut fx).unwrap();
     assert!(delta.set.is_empty());
     assert!(delta.remove.is_empty());
@@ -367,11 +282,9 @@ fn case_13_env_nix_access_returns_github_access_token() {
     let plugin = EnvPlugin::default();
     let mut env = base_env();
     env.vars.insert("GITHUB_TOKEN".into(), "nix-tok".into());
-    let mut fx = FakeEffects::new();
+    let mut fx = fx_with_secretspec();
 
-    let Planned::Ready(plan) = plugin.plan_nix(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
+    let plan = expect_ready(plugin.plan_nix(&std_req(), &env, &fx).unwrap());
     let NixAccess::AccessToken { host, token } = plugin.nix_access(&plan, &env, &mut fx).unwrap()
     else {
         panic!("expected AccessToken");
@@ -386,11 +299,9 @@ fn case_14_env_http_transport_produces_direct_bearer() {
     let transport = plugin.as_http(ApiBase::github_https());
     let mut env = base_env();
     env.vars.insert("GH_TOKEN".into(), "bearer-tok".into());
-    let mut fx = FakeEffects::new();
+    let mut fx = fx_with_secretspec();
 
-    let Planned::Ready(plan) = transport.plan_transport(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
+    let plan = expect_ready(transport.plan_transport(&std_req(), &env, &fx).unwrap());
     assert_eq!(plan.capability, Capability::HttpTransport);
     let TransportSpec::DirectBearer { api_base, token } =
         transport.open_transport(&plan, &env, &mut fx).unwrap()
@@ -412,23 +323,17 @@ fn case_15_secretspec_explicit_file_wins_over_discovery() {
         ..SecretSpecPluginConfig::default()
     });
     let env = base_env();
-    let fx = FakeEffects::new()
+    let fx = fx_with_secretspec()
         .with_file("/explicit/manifest.toml", VALID_MANIFEST)
         .with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    assert_eq!(
-        plan.mechanism,
-        Mechanism::SecretSpecGet {
-            file: PathBuf::from("/explicit/manifest.toml"),
-            profile: "default".into(),
-            secret: "GITHUB_TOKEN".into(),
-            reason: std_req().reason,
-            source: ManifestSource::Configured,
-        }
-    );
+    let (file, profile, secret, reason, source) =
+        expect_secretspec_get(plugin.plan_token(&std_req(), &env, &fx).unwrap());
+    assert_eq!(file, PathBuf::from("/explicit/manifest.toml"));
+    assert_eq!(profile, "default");
+    assert_eq!(secret, "GITHUB_TOKEN");
+    assert_eq!(reason, std_req().reason);
+    assert_eq!(source, ManifestSource::Configured);
 }
 
 #[test]
@@ -438,15 +343,11 @@ fn case_16_secretspec_explicit_tilde_path_expands_home() {
         ..SecretSpecPluginConfig::default()
     });
     let env = base_env();
-    let fx = FakeEffects::new().with_file("/Users/tester/secrets/custom.toml", VALID_MANIFEST);
+    let fx = fx_with_secretspec().with_file("/home/tester/secrets/custom.toml", VALID_MANIFEST);
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    let Mechanism::SecretSpecGet { file, source, .. } = plan.mechanism else {
-        panic!("expected SecretSpecGet");
-    };
-    assert_eq!(file, PathBuf::from("/Users/tester/secrets/custom.toml"));
+    let (file, _, _, _, source) =
+        expect_secretspec_get(plugin.plan_token(&std_req(), &env, &fx).unwrap());
+    assert_eq!(file, PathBuf::from("/home/tester/secrets/custom.toml"));
     assert_eq!(source, ManifestSource::Configured);
 }
 
@@ -457,14 +358,10 @@ fn case_17_secretspec_empty_file_string_unsets_and_discovers() {
         ..SecretSpecPluginConfig::default()
     });
     let env = base_env();
-    let fx = FakeEffects::new().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
+    let fx = fx_with_secretspec().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    let Mechanism::SecretSpecGet { source, .. } = plan.mechanism else {
-        panic!("expected SecretSpecGet");
-    };
+    let (_, _, _, _, source) =
+        expect_secretspec_get(plugin.plan_token(&std_req(), &env, &fx).unwrap());
     assert_eq!(source, ManifestSource::ProjectDiscovery);
 }
 
@@ -475,17 +372,13 @@ fn case_18_secretspec_whitespace_file_unsets_and_discovers() {
         ..SecretSpecPluginConfig::default()
     });
     let env = base_env();
-    let fx = FakeEffects::new().with_file(
-        "/Users/tester/.config/secretspec/github.toml",
+    let fx = fx_with_secretspec().with_file(
+        "/home/tester/.config/secretspec/github.toml",
         VALID_MANIFEST,
     );
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    let Mechanism::SecretSpecGet { source, .. } = plan.mechanism else {
-        panic!("expected SecretSpecGet");
-    };
+    let (_, _, _, _, source) =
+        expect_secretspec_get(plugin.plan_token(&std_req(), &env, &fx).unwrap());
     assert_eq!(source, ManifestSource::UserDiscovery);
 }
 
@@ -493,19 +386,15 @@ fn case_18_secretspec_whitespace_file_unsets_and_discovers() {
 fn case_19_secretspec_project_discovery_wins_over_user_discovery() {
     let plugin = SecretSpecPlugin::default();
     let env = base_env();
-    let fx = FakeEffects::new()
+    let fx = fx_with_secretspec()
         .with_file("/work/repo/secretspec.toml", VALID_MANIFEST)
         .with_file(
-            "/Users/tester/.config/secretspec/github.toml",
+            "/home/tester/.config/secretspec/github.toml",
             VALID_MANIFEST,
         );
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    let Mechanism::SecretSpecGet { file, source, .. } = plan.mechanism else {
-        panic!("expected SecretSpecGet");
-    };
+    let (file, _, _, _, source) =
+        expect_secretspec_get(plugin.plan_token(&std_req(), &env, &fx).unwrap());
     assert_eq!(file, PathBuf::from("/work/repo/secretspec.toml"));
     assert_eq!(source, ManifestSource::ProjectDiscovery);
 }
@@ -514,25 +403,21 @@ fn case_19_secretspec_project_discovery_wins_over_user_discovery() {
 fn case_20_secretspec_project_manifest_missing_secret_falls_back_to_user() {
     let plugin = SecretSpecPlugin::default();
     let env = base_env();
-    let fx = FakeEffects::new()
+    let fx = fx_with_secretspec()
         .with_file(
             "/work/repo/secretspec.toml",
             "[profiles.default]\nOTHER_SECRET = { required = true }\n",
         )
         .with_file(
-            "/Users/tester/.config/secretspec/github.toml",
+            "/home/tester/.config/secretspec/github.toml",
             VALID_MANIFEST,
         );
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    let Mechanism::SecretSpecGet { file, source, .. } = plan.mechanism else {
-        panic!("expected SecretSpecGet");
-    };
+    let (file, _, _, _, source) =
+        expect_secretspec_get(plugin.plan_token(&std_req(), &env, &fx).unwrap());
     assert_eq!(
         file,
-        PathBuf::from("/Users/tester/.config/secretspec/github.toml")
+        PathBuf::from("/home/tester/.config/secretspec/github.toml")
     );
     assert_eq!(source, ManifestSource::UserDiscovery);
 }
@@ -541,22 +426,18 @@ fn case_20_secretspec_project_manifest_missing_secret_falls_back_to_user() {
 fn case_21_secretspec_project_manifest_missing_profile_falls_back_to_user() {
     let plugin = SecretSpecPlugin::default();
     let env = base_env();
-    let fx = FakeEffects::new()
+    let fx = fx_with_secretspec()
         .with_file(
             "/work/repo/secretspec.toml",
             "[profiles.other]\nGITHUB_TOKEN = { required = true }\n",
         )
         .with_file(
-            "/Users/tester/.config/secretspec/github.toml",
+            "/home/tester/.config/secretspec/github.toml",
             VALID_MANIFEST,
         );
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    let Mechanism::SecretSpecGet { source, .. } = plan.mechanism else {
-        panic!("expected SecretSpecGet");
-    };
+    let (_, _, _, _, source) =
+        expect_secretspec_get(plugin.plan_token(&std_req(), &env, &fx).unwrap());
     assert_eq!(source, ManifestSource::UserDiscovery);
 }
 
@@ -565,14 +446,10 @@ fn case_22_secretspec_user_discovery_respects_xdg_config_home() {
     let plugin = SecretSpecPlugin::default();
     let mut env = base_env();
     env.xdg_config_home = Some(PathBuf::from("/custom/xdg"));
-    let fx = FakeEffects::new().with_file("/custom/xdg/secretspec/github.toml", VALID_MANIFEST);
+    let fx = fx_with_secretspec().with_file("/custom/xdg/secretspec/github.toml", VALID_MANIFEST);
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    let Mechanism::SecretSpecGet { file, source, .. } = plan.mechanism else {
-        panic!("expected SecretSpecGet");
-    };
+    let (file, _, _, _, source) =
+        expect_secretspec_get(plugin.plan_token(&std_req(), &env, &fx).unwrap());
     assert_eq!(file, PathBuf::from("/custom/xdg/secretspec/github.toml"));
     assert_eq!(source, ManifestSource::UserDiscovery);
 }
@@ -582,20 +459,16 @@ fn case_23_secretspec_user_discovery_falls_back_to_home_dot_config() {
     let plugin = SecretSpecPlugin::default();
     let mut env = base_env();
     env.xdg_config_home = None;
-    let fx = FakeEffects::new().with_file(
-        "/Users/tester/.config/secretspec/github.toml",
+    let fx = fx_with_secretspec().with_file(
+        "/home/tester/.config/secretspec/github.toml",
         VALID_MANIFEST,
     );
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    let Mechanism::SecretSpecGet { file, .. } = plan.mechanism else {
-        panic!("expected SecretSpecGet");
-    };
+    let (file, _, _, _, _) =
+        expect_secretspec_get(plugin.plan_token(&std_req(), &env, &fx).unwrap());
     assert_eq!(
         file,
-        PathBuf::from("/Users/tester/.config/secretspec/github.toml")
+        PathBuf::from("/home/tester/.config/secretspec/github.toml")
     );
 }
 
@@ -603,14 +476,10 @@ fn case_23_secretspec_user_discovery_falls_back_to_home_dot_config() {
 fn case_24_secretspec_toml_probe_handles_inline_tables() {
     let plugin = SecretSpecPlugin::default();
     let env = base_env();
-    let fx = FakeEffects::new().with_file("/work/repo/secretspec.toml", INLINE_TABLE_MANIFEST);
+    let fx = fx_with_secretspec().with_file("/work/repo/secretspec.toml", INLINE_TABLE_MANIFEST);
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready for inline-table manifest");
-    };
-    let Mechanism::SecretSpecGet { source, .. } = plan.mechanism else {
-        panic!("expected SecretSpecGet");
-    };
+    let (_, _, _, _, source) =
+        expect_secretspec_get(plugin.plan_token(&std_req(), &env, &fx).unwrap());
     assert_eq!(source, ManifestSource::ProjectDiscovery);
 }
 
@@ -618,7 +487,7 @@ fn case_24_secretspec_toml_probe_handles_inline_tables() {
 fn case_25_secretspec_rejects_malformed_project_manifest() {
     let plugin = SecretSpecPlugin::default();
     let env = base_env();
-    let fx = FakeEffects::new().with_file("/work/repo/secretspec.toml", "not valid toml = [");
+    let fx = fx_with_secretspec().with_file("/work/repo/secretspec.toml", "not valid toml = [");
 
     let err = plugin.plan_token(&std_req(), &env, &fx).unwrap_err();
     assert!(matches!(err, AuthError::InvalidConfig(_)));
@@ -631,7 +500,7 @@ fn case_26_secretspec_rejects_malformed_configured_manifest() {
         ..SecretSpecPluginConfig::default()
     });
     let env = base_env();
-    let fx = FakeEffects::new().with_file("/bad/manifest.toml", "[[[broken");
+    let fx = fx_with_secretspec().with_file("/bad/manifest.toml", "[[[broken");
 
     let err = plugin.plan_token(&std_req(), &env, &fx).unwrap_err();
     assert!(matches!(err, AuthError::InvalidConfig(_)));
@@ -643,14 +512,10 @@ fn case_27_secretspec_profile_env_overrides_merge_profile() {
     let mut env = base_env();
     env.vars
         .insert("SECRETSPEC_PROFILE".into(), "custom-merge".into());
-    let fx = FakeEffects::new().with_file("/work/repo/secretspec.toml", INLINE_TABLE_MANIFEST);
+    let fx = fx_with_secretspec().with_file("/work/repo/secretspec.toml", INLINE_TABLE_MANIFEST);
 
-    let Planned::Ready(plan) = plugin.plan_elevation(&merge_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    let Mechanism::SecretSpecGet { profile, .. } = plan.mechanism else {
-        panic!("expected SecretSpecGet");
-    };
+    let (_, profile, _, _, _) =
+        expect_secretspec_get(plugin.plan_elevation(&merge_req(), &env, &fx).unwrap());
     assert_eq!(profile, "custom-merge");
 }
 
@@ -660,14 +525,10 @@ fn case_28_secretspec_profile_env_does_not_override_standard_scope() {
     let mut env = base_env();
     env.vars
         .insert("SECRETSPEC_PROFILE".into(), "pull-request-merge".into());
-    let fx = FakeEffects::new().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
+    let fx = fx_with_secretspec().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    let Mechanism::SecretSpecGet { profile, .. } = plan.mechanism else {
-        panic!("expected SecretSpecGet");
-    };
+    let (_, profile, _, _, _) =
+        expect_secretspec_get(plugin.plan_token(&std_req(), &env, &fx).unwrap());
     assert_eq!(profile, "default");
 }
 
@@ -685,14 +546,10 @@ fn case_29_secretspec_cli_merge_profile_beats_secretspec_profile_env() {
     let mut env = base_env();
     env.vars
         .insert("SECRETSPEC_PROFILE".into(), "env-merge".into());
-    let fx = FakeEffects::new().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
+    let fx = fx_with_secretspec().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
 
-    let Planned::Ready(plan) = plugin.plan_elevation(&merge_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    let Mechanism::SecretSpecGet { profile, .. } = plan.mechanism else {
-        panic!("expected SecretSpecGet");
-    };
+    let (_, profile, _, _, _) =
+        expect_secretspec_get(plugin.plan_elevation(&merge_req(), &env, &fx).unwrap());
     assert_eq!(profile, "pull-request-merge");
 }
 
@@ -701,14 +558,10 @@ fn case_30_secretspec_blank_profile_env_ignored() {
     let plugin = SecretSpecPlugin::default();
     let mut env = base_env();
     env.vars.insert("SECRETSPEC_PROFILE".into(), "   ".into());
-    let fx = FakeEffects::new().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
+    let fx = fx_with_secretspec().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
 
-    let Planned::Ready(plan) = plugin.plan_elevation(&merge_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    let Mechanism::SecretSpecGet { profile, .. } = plan.mechanism else {
-        panic!("expected SecretSpecGet");
-    };
+    let (_, profile, _, _, _) =
+        expect_secretspec_get(plugin.plan_elevation(&merge_req(), &env, &fx).unwrap());
     assert_eq!(profile, "pull-request-merge");
 }
 
@@ -720,14 +573,10 @@ fn case_31_secretspec_reason_env_overrides_request_reason() {
         "SECRETSPEC_REASON".into(),
         "explicit operator reason".into(),
     );
-    let fx = FakeEffects::new().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
+    let fx = fx_with_secretspec().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    let Mechanism::SecretSpecGet { reason, .. } = plan.mechanism else {
-        panic!("expected SecretSpecGet");
-    };
+    let (_, _, _, reason, _) =
+        expect_secretspec_get(plugin.plan_token(&std_req(), &env, &fx).unwrap());
     assert_eq!(reason.as_str(), "explicit operator reason");
 }
 
@@ -736,14 +585,10 @@ fn case_32_secretspec_blank_reason_env_ignored() {
     let plugin = SecretSpecPlugin::default();
     let mut env = base_env();
     env.vars.insert("SECRETSPEC_REASON".into(), "  ".into());
-    let fx = FakeEffects::new().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
+    let fx = fx_with_secretspec().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    let Mechanism::SecretSpecGet { reason, .. } = plan.mechanism else {
-        panic!("expected SecretSpecGet");
-    };
+    let (_, _, _, reason, _) =
+        expect_secretspec_get(plugin.plan_token(&std_req(), &env, &fx).unwrap());
     assert_eq!(reason.as_str(), "sync pull requests");
 }
 
@@ -753,7 +598,7 @@ fn case_33_secretspec_multiline_reason_env_rejected() {
     let mut env = base_env();
     env.vars
         .insert("SECRETSPEC_REASON".into(), "line1\nline2".into());
-    let fx = FakeEffects::new().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
+    let fx = fx_with_secretspec().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
 
     let err = plugin.plan_token(&std_req(), &env, &fx).unwrap_err();
     assert!(matches!(err, AuthError::InvalidReason(_)));
@@ -763,14 +608,10 @@ fn case_33_secretspec_multiline_reason_env_rejected() {
 fn case_34_secretspec_memoizes_equal_plans_across_child_and_nix() {
     let plugin = SecretSpecPlugin::default();
     let env = base_env();
-    let mut fx = FakeEffects::new().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
+    let mut fx = fx_with_secretspec().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
 
-    let Planned::Ready(child_plan) = plugin.plan_child(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
-    let Planned::Ready(nix_plan) = plugin.plan_nix(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
+    let child_plan = expect_ready(plugin.plan_child(&std_req(), &env, &fx).unwrap());
+    let nix_plan = expect_ready(plugin.plan_nix(&std_req(), &env, &fx).unwrap());
 
     let _delta = plugin.child_env(&child_plan, &env, &mut fx).unwrap();
     let _access = plugin.nix_access(&nix_plan, &env, &mut fx).unwrap();
@@ -786,21 +627,19 @@ fn case_34_secretspec_memoizes_equal_plans_across_child_and_nix() {
 fn case_35_secretspec_emits_notice_before_capture() {
     let plugin = SecretSpecPlugin::default();
     let env = base_env();
-    let mut fx = FakeEffects::new().with_file(
-        "/Users/tester/.config/secretspec/github.toml",
+    let mut fx = fx_with_secretspec().with_file(
+        "/home/tester/.config/secretspec/github.toml",
         VALID_MANIFEST,
     );
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
+    let plan = expect_ready(plugin.plan_token(&std_req(), &env, &fx).unwrap());
     let _tok = plugin.resolve_token(&plan, &env, &mut fx).unwrap();
 
     assert_eq!(fx.events.len(), 2);
     assert!(
-        matches!(&fx.events[0], Event::Notice(msg) if msg.contains("~/.config/secretspec/github.toml"))
+        matches!(&fx.events[0], EffectEvent::Notice(msg) if msg.contains("~/.config/secretspec/github.toml"))
     );
-    assert!(matches!(&fx.events[1], Event::Capture(_)));
+    assert!(matches!(&fx.events[1], EffectEvent::Capture(_)));
 }
 
 #[test]
@@ -810,14 +649,14 @@ fn case_36_secretspec_notice_abbreviates_home() {
         capability: Capability::TokenResolver,
         scope: Scope::Standard,
         mechanism: Mechanism::SecretSpecGet {
-            file: PathBuf::from("/Users/tester/.config/secretspec/github.toml"),
+            file: PathBuf::from("/home/tester/.config/secretspec/github.toml"),
             profile: "default".into(),
             secret: "GITHUB_TOKEN".into(),
             reason: Reason::new("check status").unwrap(),
             source: ManifestSource::UserDiscovery,
         },
     };
-    let line = plan.notice(Some(Path::new("/Users/tester"))).unwrap();
+    let line = plan.notice(Some(Path::new("/home/tester"))).unwrap();
     assert_eq!(
         line,
         "auth: reading GITHUB_TOKEN via secretspec (~/.config/secretspec/github.toml, profile=default, reason=\"check status\")"
@@ -828,11 +667,9 @@ fn case_36_secretspec_notice_abbreviates_home() {
 fn case_37_secretspec_child_env_sets_github_token_and_removes_gh_token() {
     let plugin = SecretSpecPlugin::default();
     let env = base_env();
-    let mut fx = FakeEffects::new().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
+    let mut fx = fx_with_secretspec().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
 
-    let Planned::Ready(plan) = plugin.plan_child(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
+    let plan = expect_ready(plugin.plan_child(&std_req(), &env, &fx).unwrap());
     let delta = plugin.child_env(&plan, &env, &mut fx).unwrap();
     assert_eq!(
         delta.set.get("GITHUB_TOKEN").unwrap().expose(),
@@ -846,7 +683,7 @@ fn case_37_secretspec_child_env_sets_github_token_and_removes_gh_token() {
 fn case_38_secretspec_command_elevator_skips_standard_scope() {
     let plugin = SecretSpecPlugin::default();
     let env = base_env();
-    let fx = FakeEffects::new().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
+    let fx = fx_with_secretspec().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
 
     assert!(matches!(
         plugin.plan_elevation(&std_req(), &env, &fx).unwrap(),
@@ -861,11 +698,9 @@ fn case_39_secretspec_elevator_get_mode_reads_once_for_batch() {
         ..SecretSpecPluginConfig::default()
     });
     let env = base_env();
-    let mut fx = FakeEffects::new().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
+    let mut fx = fx_with_secretspec().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
 
-    let Planned::Ready(plan) = plugin.plan_elevation(&merge_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
+    let plan = expect_ready(plugin.plan_elevation(&merge_req(), &env, &fx).unwrap());
     let session = plugin.open_session(&plan, &env, &mut fx).unwrap();
     assert_eq!(fx.capture_count(), 1);
 
@@ -907,16 +742,14 @@ fn case_40_secretspec_elevator_run_mode_wraps_command_without_reading_secret() {
         ..SecretSpecPluginConfig::default()
     });
     let env = base_env();
-    let mut fx = FakeEffects::new().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
+    let mut fx = fx_with_secretspec().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
 
-    let Planned::Ready(plan) = plugin.plan_elevation(&merge_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
+    let plan = expect_ready(plugin.plan_elevation(&merge_req(), &env, &fx).unwrap());
     assert!(matches!(plan.mechanism, Mechanism::SecretSpecRun { .. }));
 
     let session = plugin.open_session(&plan, &env, &mut fx).unwrap();
     assert_eq!(fx.capture_count(), 0);
-    assert!(matches!(&fx.events[0], Event::Notice(msg) if msg.contains("secretspec run")));
+    assert!(matches!(&fx.events[0], EffectEvent::Notice(msg) if msg.contains("secretspec run")));
 
     let wrapped = session.wrap(CommandSpec {
         program: OsString::from("gh"),
@@ -959,14 +792,12 @@ fn case_40_secretspec_elevator_run_mode_wraps_command_without_reading_secret() {
 fn case_41_secretspec_get_always_passes_explicit_profile_flag() {
     let plugin = SecretSpecPlugin::default();
     let env = base_env();
-    let mut fx = FakeEffects::new().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
+    let mut fx = fx_with_secretspec().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
+    let plan = expect_ready(plugin.plan_token(&std_req(), &env, &fx).unwrap());
     let _tok = plugin.resolve_token(&plan, &env, &mut fx).unwrap();
 
-    let Event::Capture(argv) = &fx.events[1] else {
+    let EffectEvent::Capture(argv) = &fx.events[1] else {
         panic!("expected Capture");
     };
     assert_eq!(
@@ -989,12 +820,11 @@ fn case_41_secretspec_get_always_passes_explicit_profile_flag() {
 fn case_42_secretspec_empty_stdout_returns_empty_error() {
     let plugin = SecretSpecPlugin::default();
     let env = base_env();
-    let mut fx = FakeEffects::new().with_file("/work/repo/secretspec.toml", VALID_MANIFEST);
-    fx.capture_response = Ok("   \n".into());
+    let mut fx = fx_with_secretspec()
+        .with_file("/work/repo/secretspec.toml", VALID_MANIFEST)
+        .with_capture_ok("   \n");
 
-    let Planned::Ready(plan) = plugin.plan_token(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
+    let plan = expect_ready(plugin.plan_token(&std_req(), &env, &fx).unwrap());
     let err = plugin.resolve_token(&plan, &env, &mut fx).unwrap_err();
     assert!(matches!(err, AuthError::Empty { .. }));
 }
@@ -1003,8 +833,7 @@ fn case_42_secretspec_empty_stdout_returns_empty_error() {
 fn case_43_secretspec_preflight_checks_path_and_manifest_without_capturing() {
     let plugin = SecretSpecPlugin::default();
     let env = base_env();
-    let mut fx = FakeEffects::new();
-    fx.path_commands.clear();
+    let fx = fx_with_secretspec().without_command("secretspec");
 
     let findings = plugin.preflight(&[(Capability::CommandElevator, Scope::Merge)], &env, &fx);
     assert_eq!(fx.capture_count(), 0);
@@ -1030,7 +859,7 @@ fn case_44_chain_returns_no_provider_with_all_skip_reasons() {
     let env_plugin = EnvPlugin::default();
     let ss_plugin = SecretSpecPlugin::default();
     let env = base_env();
-    let fx = FakeEffects::new();
+    let fx = fx_with_secretspec();
 
     let chain = Chain::<dyn TokenResolver> {
         capability: Capability::TokenResolver,
@@ -1052,18 +881,14 @@ fn case_44_chain_returns_no_provider_with_all_skip_reasons() {
 fn case_45_none_plugin_explicit_anonymous_and_strips_env_tokens() {
     let none = NonePlugin;
     let env = base_env();
-    let mut fx = FakeEffects::new();
+    let mut fx = fx_with_secretspec();
 
-    let Planned::Ready(child_plan) = none.plan_child(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
+    let child_plan = expect_ready(none.plan_child(&std_req(), &env, &fx).unwrap());
     let delta = none.child_env(&child_plan, &env, &mut fx).unwrap();
     assert!(delta.remove.contains("GH_TOKEN"));
     assert!(delta.remove.contains("GITHUB_TOKEN"));
 
-    let Planned::Ready(nix_plan) = none.plan_nix(&std_req(), &env, &fx).unwrap() else {
-        panic!("expected Ready");
-    };
+    let nix_plan = expect_ready(none.plan_nix(&std_req(), &env, &fx).unwrap());
     assert!(matches!(
         none.nix_access(&nix_plan, &env, &mut fx).unwrap(),
         NixAccess::Anonymous { .. }

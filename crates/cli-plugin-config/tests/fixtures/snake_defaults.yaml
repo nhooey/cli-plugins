@@ -1,0 +1,6 @@
+server:
+  bind_host: 127.0.0.1
+  listen_port: 8080
+storage:
+  max_connections: 16
+  db_path: /var/lib/example/default.db

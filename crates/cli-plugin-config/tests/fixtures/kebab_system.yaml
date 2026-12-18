@@ -1,0 +1,8 @@
+plugins:
+  secretspec:
+    file: /etc/secretspec/github.toml
+    profile: system-profile
+  env:
+    reject-values: [credentinel-placeholder, system-placeholder]
+capabilities:
+  http-transport: [credentinel, secretspec]

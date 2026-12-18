@@ -25,7 +25,10 @@ in
         root = ../.;
         pname = "cli-plugins";
         version = "0.1.0";
-        extraFilesets = [ ../clippy.toml ];
+        extraFilesets = [
+          ../clippy.toml
+          (lib.fileset.fileFilter (file: file.hasExt "yaml") ../crates)
+        ];
       };
     in
     {

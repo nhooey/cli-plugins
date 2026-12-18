@@ -1,12 +1,13 @@
 # Working on this repository
 
-This repository is a Cargo workspace with five crates providing layered YAML configuration and compile-time CLI authentication plugins, plus a Nix Crane check helper exported from `nix/crane-checks.nix`.
+This repository is a Cargo workspace with six crates providing layered YAML configuration and compile-time CLI authentication plugins, plus a Nix Crane check helper exported from `nix/crane-checks.nix`.
 `README.md` summarizes each crate; `flake.nix` exports `lib.mkCraneChecks` and delegates contributor checks and dev shells to the `dev/` partition.
 
 ## Layout
 
-- **`crates/cli-plugin-config`:** layered XDG YAML configuration facade over `figment`, `etcetera`, and `serde_yaml_ng`.
-- **`crates/cli-auth-traits`:** pure capability traits (`TokenResolver`, `HttpTransport`, `ChildCredentials`, `CommandElevator`, `NixAccessToken`, `AuthPreflight`) and secret wrappers with zero HTTP or async dependencies.
+- **`crates/cli-plugin-config`:** layered XDG YAML configuration facade over `figment`, `etcetera`, and `serde_yaml_ng` with optional system layer and configurable environment key casing (`kebab-case` or `snake_case`).
+- **`crates/cli-auth-traits`:** pure capability traits (`TokenResolver`, `HttpTransport`, `ChildCredentials`, `CommandElevator`, `NixAccessToken`, `AuthPreflight`), token adapters (`TokenTransport`, `TokenNixAccess`, `TokenChildEnv`), serializable non-secret plan/preflight metadata, secret wrappers, and feature-gated `testing` doubles (`MemoryProbe`, `FakeEffects`) with zero HTTP or async dependencies.
+- **`crates/cli-plugin-credentinel`:** zero-secret Unix-socket proxy plugin (`gh.sock`/`git.sock`) implementing `HttpTransport`, `ChildCredentials`, `NixAccessToken`, and `AuthPreflight`.
 - **`crates/cli-plugin-env`:** scope-limited environment token plugin (`GH_TOKEN`/`GITHUB_TOKEN`) with placeholder rejection.
 - **`crates/cli-plugin-secretspec`:** SecretSpec planner using `toml`, memoized `secretspec get`, `secretspec run`, and child environment sanitization.
 - **`crates/cli-auth-octocrab`:** adapter turning `TransportSpec` into an `octocrab::Octocrab` client for direct TLS bearer auth or HTTP/1.1 over a Unix socket.

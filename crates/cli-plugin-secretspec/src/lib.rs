@@ -12,10 +12,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use cli_auth_traits::{
-    ApiBase, AuthEnv, AuthError, AuthPreflight, AuthRequest, Capability, ChildCredentials,
-    CommandElevator, CommandSpec, Effects, ElevatedSession, EnvDelta, EnvValue, Finding,
-    ManifestSource, Mechanism, NixAccess, NixAccessToken, Plan, Planned, Probe, ProviderId, Reason,
-    Scope, Severity, TokenResolver, TokenTransport,
+    ApiBase, AuthEnv, AuthError, AuthPreflight, AuthRequest, Capability, CommandElevator,
+    CommandSpec, Effects, ElevatedSession, EnvDelta, EnvValue, Finding, ManifestSource, Mechanism,
+    Plan, Planned, Probe, ProviderId, Reason, Scope, Severity, TokenChildEnv, TokenResolver,
+    TokenTransport,
 };
 use cli_plugin_config::expand_tilde;
 use secrecy::{ExposeSecret, SecretString};
@@ -221,6 +221,44 @@ impl SecretSpecPlugin {
 
         Ok(None)
     }
+
+    fn resolve_manifest_inputs(
+        &self,
+        scope: Scope,
+        req: &AuthRequest,
+        env: &AuthEnv,
+        probe: &dyn Probe,
+        missing_label: &str,
+    ) -> Result<Result<ResolvedManifest, Planned>, AuthError> {
+        let profile = self.effective_profile(scope, env)?;
+        let secret = self.effective_secret()?.to_owned();
+        let reason = Self::effective_reason(req, env)?;
+
+        let Some((file, source)) = self.discover_manifest(&profile, &secret, env, probe)? else {
+            return Ok(Err(Planned::Skip {
+                provider: Self::ID,
+                why: format!(
+                    "no secretspec manifest declares {missing_label} {profile:?} secret {secret:?}"
+                ),
+            }));
+        };
+
+        Ok(Ok(ResolvedManifest {
+            file,
+            profile,
+            secret,
+            reason,
+            source,
+        }))
+    }
+}
+
+struct ResolvedManifest {
+    file: PathBuf,
+    profile: String,
+    secret: String,
+    reason: Reason,
+    source: ManifestSource,
 }
 
 /// Parses a SecretSpec TOML manifest using the [`toml`] crate and checks whether
@@ -261,17 +299,9 @@ impl TokenResolver for SecretSpecPlugin {
         env: &AuthEnv,
         probe: &dyn Probe,
     ) -> Result<Planned, AuthError> {
-        let profile = self.effective_profile(req.scope, env)?;
-        let secret = self.effective_secret()?.to_owned();
-        let reason = Self::effective_reason(req, env)?;
-
-        let Some((file, source)) = self.discover_manifest(&profile, &secret, env, probe)? else {
-            return Ok(Planned::Skip {
-                provider: Self::ID,
-                why: format!(
-                    "no secretspec manifest declares profile {profile:?} secret {secret:?}"
-                ),
-            });
+        let resolved = match self.resolve_manifest_inputs(req.scope, req, env, probe, "profile")? {
+            Ok(resolved) => resolved,
+            Err(skip) => return Ok(skip),
         };
 
         Ok(Planned::Ready(Plan {
@@ -279,11 +309,11 @@ impl TokenResolver for SecretSpecPlugin {
             capability: Capability::TokenResolver,
             scope: req.scope,
             mechanism: Mechanism::SecretSpecGet {
-                file,
-                profile,
-                secret,
-                reason,
-                source,
+                file: resolved.file,
+                profile: resolved.profile,
+                secret: resolved.secret,
+                reason: resolved.reason,
+                source: resolved.source,
             },
         }))
     }
@@ -358,35 +388,9 @@ impl TokenResolver for SecretSpecPlugin {
     }
 }
 
-impl ChildCredentials for SecretSpecPlugin {
-    fn id(&self) -> ProviderId {
-        Self::ID
-    }
-
-    fn plan_child(
-        &self,
-        req: &AuthRequest,
-        env: &AuthEnv,
-        probe: &dyn Probe,
-    ) -> Result<Planned, AuthError> {
-        self.plan_token(req, env, probe)
-            .map(|planned| match planned {
-                Planned::Ready(plan) => Planned::Ready(Plan {
-                    capability: Capability::ChildCredentials,
-                    ..plan
-                }),
-                skip @ Planned::Skip { .. } => skip,
-            })
-    }
-
-    fn child_env(
-        &self,
-        plan: &Plan,
-        env: &AuthEnv,
-        fx: &mut dyn Effects,
-    ) -> Result<EnvDelta, AuthError> {
-        let token = self.resolve_token(plan, env, fx)?;
-        Ok(github_token_delta_stripping_gh_token(token))
+impl TokenChildEnv for SecretSpecPlugin {
+    fn env_for_token(&self, token: SecretString) -> EnvDelta {
+        github_token_delta_stripping_gh_token(token)
     }
 }
 
@@ -411,31 +415,24 @@ impl CommandElevator for SecretSpecPlugin {
             });
         }
 
-        let profile = self.effective_profile(Scope::Merge, env)?;
-        let secret = self.effective_secret()?.to_owned();
-        let reason = Self::effective_reason(req, env)?;
-
-        let Some((file, source)) = self.discover_manifest(&profile, &secret, env, probe)? else {
-            return Ok(Planned::Skip {
-                provider: Self::ID,
-                why: format!(
-                    "no secretspec manifest declares merge profile {profile:?} secret {secret:?}"
-                ),
-            });
-        };
+        let resolved =
+            match self.resolve_manifest_inputs(Scope::Merge, req, env, probe, "merge profile")? {
+                Ok(resolved) => resolved,
+                Err(skip) => return Ok(skip),
+            };
 
         let mechanism = match self.config.elevation {
             ElevationMode::Get => Mechanism::SecretSpecGet {
-                file,
-                profile,
-                secret,
-                reason,
-                source,
+                file: resolved.file,
+                profile: resolved.profile,
+                secret: resolved.secret,
+                reason: resolved.reason,
+                source: resolved.source,
             },
             ElevationMode::Run => Mechanism::SecretSpecRun {
-                file,
-                profile,
-                reason,
+                file: resolved.file,
+                profile: resolved.profile,
+                reason: resolved.reason,
             },
         };
 
@@ -503,41 +500,6 @@ impl CommandElevator for SecretSpecPlugin {
                 capability: Capability::CommandElevator,
             }),
         }
-    }
-}
-
-impl NixAccessToken for SecretSpecPlugin {
-    fn id(&self) -> ProviderId {
-        Self::ID
-    }
-
-    fn plan_nix(
-        &self,
-        req: &AuthRequest,
-        env: &AuthEnv,
-        probe: &dyn Probe,
-    ) -> Result<Planned, AuthError> {
-        self.plan_token(req, env, probe)
-            .map(|planned| match planned {
-                Planned::Ready(plan) => Planned::Ready(Plan {
-                    capability: Capability::NixAccessToken,
-                    ..plan
-                }),
-                skip @ Planned::Skip { .. } => skip,
-            })
-    }
-
-    fn nix_access(
-        &self,
-        plan: &Plan,
-        env: &AuthEnv,
-        fx: &mut dyn Effects,
-    ) -> Result<NixAccess, AuthError> {
-        let token = self.resolve_token(plan, env, fx)?;
-        Ok(NixAccess::AccessToken {
-            host: "github.com".to_owned(),
-            token,
-        })
     }
 }
 

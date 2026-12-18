@@ -1,0 +1,2 @@
+storage:
+  db_path: /home/tester/.local/state/example/user.db
