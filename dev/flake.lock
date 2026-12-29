@@ -17,11 +17,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797803456,
-        "narHash": "sha256-rIu9VzCvqsqCmNupvvZGcDnYmdaFt3T7/iHCX9xxxh0=",
+        "lastModified": 1798371724,
+        "narHash": "sha256-C+yZQrSfqYqUhAWdAsB6bVj1QsTB7jYcaetrGn/yIS8=",
         "owner": "nhooey",
         "repo": "clojure-repl-nix",
-        "rev": "c7ef95749d8b85eb93f19d3d36c81ba8e7a0c050",
+        "rev": "756b17a638c545b9ef034a3dc272551eda4febb3",
         "type": "github"
       },
       "original": {
@@ -138,6 +138,7 @@
         "flake-parts": [
           "dev-flake-parts"
         ],
+        "nix-perf": "nix-perf",
         "nixpkgs": [
           "dev-nixpkgs"
         ],
@@ -146,16 +147,37 @@
         ]
       },
       "locked": {
-        "lastModified": 1797805935,
-        "narHash": "sha256-LZgP2FATy/IjeymTF7vIA9kBoKTaELn5681q+bqUnW4=",
+        "lastModified": 1798464989,
+        "narHash": "sha256-E1sY5BK1fHu31J5nMuGOS/8xmnZMMvT/Jc0A3Xcyl9U=",
         "owner": "nhooey",
         "repo": "nix-dev-modules",
-        "rev": "2dbbfaca0460a8de9246e26952d66c341017c0be",
+        "rev": "bd9ce3bef1783a840127c1a2182b9e717933ded2",
         "type": "github"
       },
       "original": {
         "owner": "nhooey",
         "repo": "nix-dev-modules",
+        "type": "github"
+      }
+    },
+    "nix-perf": {
+      "inputs": {
+        "nixpkgs": [
+          "nix-dev-modules",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798370570,
+        "narHash": "sha256-Gfn7xwlHXa1Ayqo/5NESUdgoVWk+yEPMw5shV7ZSxbM=",
+        "owner": "nhooey",
+        "repo": "nix-perf",
+        "rev": "7d1851f711e8ff5a3c9ceaceb1bc32d06aad71f7",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nhooey",
+        "repo": "nix-perf",
         "type": "github"
       }
     },
