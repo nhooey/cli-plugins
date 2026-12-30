@@ -1,0 +1,5 @@
+plugins:
+  secretspec:
+    file: "~/.config/secretspec/custom.toml"
+    profiles:
+      merge: custom-merge

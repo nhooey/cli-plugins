@@ -1,0 +1,44 @@
+# Shipped defaults for `plugins.credentinel` (zero-secret Credentinel Unix-socket proxy plugin).
+# Compose into `cli_plugin_config::LoadSpec` via `with_defaults_fragment` or `with_defaults_fragments`.
+plugins:
+  credentinel:
+    # Directory containing Credentinel's Unix domain sockets (`~` expands against `$HOME`).
+    # Allowed values: non-empty filesystem path without NUL bytes.
+    # Unit: filesystem path.
+    socket-dir: "~/.credentinel/s"
+
+    # GitHub API HTTP/1.1 Unix socket filename (relative to `socket-dir`) or explicit path.
+    # Allowed values: non-empty filename or filesystem path without NUL bytes.
+    # Unit: filename or filesystem path.
+    gh-socket: gh.sock
+
+    # Optional Git SOCKS5 Unix socket filename (relative to `socket-dir`) or explicit path
+    # for child `git` and Nix `git+` transport.
+    # Allowed values: non-empty filename or path without NUL bytes, or `null` to disable Git proxying.
+    # Unit: filename or filesystem path.
+    git-socket: git.sock
+
+    # `gh` CLI configuration directory containing `config.yml` with `http_unix_socket`
+    # (`~` expands against `$HOME`).
+    # Allowed values: non-empty filesystem path without NUL bytes.
+    # Unit: filesystem path.
+    gh-config-dir: "~/.credentinel/gh"
+
+    # Non-secret placeholder token validated and replaced by the Credentinel daemon outside the
+    # client process.
+    # Allowed values: non-empty single-line string without NUL bytes or real GitHub token prefixes
+    # (`ghp_`, `github_pat_`, `ghs_`, `gho_`).
+    # Unit: opaque placeholder string.
+    placeholder: credentinel-placeholder
+
+    # Plain HTTP GitHub API base URI routed over `gh-socket` (Credentinel terminates TLS).
+    # Allowed values: non-empty single-line `http://` URI without NUL bytes.
+    # Unit: URI.
+    api-base: "http://api.github.com"
+
+    # Credential scopes this plugin is allowed to satisfy.
+    # Allowed values: list of `standard` | `merge` (overriding replaces the whole list and stops
+    # following future default additions).
+    # Unit: scope names.
+    scopes:
+      - standard

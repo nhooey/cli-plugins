@@ -1,0 +1,4 @@
+plugins:
+  credentinel:
+    socket-dir: /run/credentinel
+    git-socket: null

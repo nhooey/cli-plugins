@@ -1,0 +1,7 @@
+plugins:
+  secretspec:
+    profile: app-default-profile
+capabilities:
+  http-transport:
+    - env
+    - secretspec

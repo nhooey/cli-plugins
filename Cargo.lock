@@ -164,6 +164,7 @@ name = "cli-plugin-env"
 version = "0.1.0"
 dependencies = [
  "cli-auth-traits",
+ "cli-plugin-config",
  "secrecy",
  "serde",
 ]
@@ -174,6 +175,7 @@ version = "0.1.0"
 dependencies = [
  "cli-auth-traits",
  "cli-plugin-config",
+ "cli-plugin-credentinel",
  "cli-plugin-env",
  "secrecy",
  "serde",

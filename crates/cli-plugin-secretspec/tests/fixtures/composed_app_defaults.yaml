@@ -1,0 +1,18 @@
+app:
+  default-branch: main
+  timeout-seconds: 30
+capabilities:
+  http-transport:
+    - credentinel
+    - env
+    - secretspec
+  child-credentials:
+    - credentinel
+    - env
+    - secretspec
+  command-elevator:
+    - secretspec
+  nix-access-token:
+    - credentinel
+    - env
+    - secretspec

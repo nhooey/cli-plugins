@@ -5,6 +5,38 @@
 //! duplicate mapping keys and multi-document streams), GitHub token-prefix rejection,
 //! project/plan trust-boundary filtering, configurable environment key casing (`kebab-case` or
 //! `snake_case`), and per-key provenance rendering for `config show`.
+//!
+//! # Composing shipped app defaults with plugin `DEFAULTS_YAML` fragments
+//!
+//! Applications embed their own standalone defaults file via `include_str!` and compose any
+//! authentication plugin `DEFAULTS_YAML` fragments underneath it via
+//! [`LoadSpec::with_defaults_fragment`] or [`LoadSpec::with_defaults_fragments`]. Every fragment
+//! merges in order under `"defaults"` provenance before the application's own `defaults_yaml`, so
+//! app defaults can override individual plugin keys while untouched keys keep `"defaults"`
+//! provenance:
+//!
+//! ```rust,ignore
+//! use std::collections::BTreeMap;
+//! use cli_plugin_config::{EnvKeyCase, LoadSpec, NamedYaml, load_from};
+//!
+//! const APP_DEFAULTS_YAML: &str = include_str!("../config/app.default.yaml");
+//!
+//! let env_vars: BTreeMap<String, String> = std::env::vars().collect();
+//! let cli_sets: Vec<String> = Vec::new();
+//! let spec = LoadSpec::new("example-cli", APP_DEFAULTS_YAML, &env_vars, &cli_sets)
+//!     .with_defaults_fragments([
+//!         cli_plugin_credentinel::DEFAULTS_YAML,
+//!         cli_plugin_env::DEFAULTS_YAML,
+//!         cli_plugin_secretspec::DEFAULTS_YAML,
+//!     ])
+//!     .with_system_yaml(NamedYaml {
+//!         label: "system: /etc/example-cli/config.yaml",
+//!         yaml: system_yaml,
+//!     })
+//!     .with_env_key_case(EnvKeyCase::KebabCase);
+//!
+//! let loaded = load_from::<AppConfig>(&spec)?;
+//! ```
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -129,11 +161,19 @@ impl EnvKeyCase {
 }
 
 /// Pure inputs for [`load_from`], keeping unit tests free of host filesystem or `std::env` state.
+///
+/// Compose plugin `DEFAULTS_YAML` fragments underneath an application's own shipped defaults file
+/// with [`Self::with_defaults_fragment`] or [`Self::with_defaults_fragments`], then attach any
+/// optional [`Self::with_system_yaml`], [`Self::with_user_yaml`], [`Self::with_project_yaml`],
+/// and [`Self::with_env_key_case`] layers before calling [`load_from`].
 #[derive(Debug, Clone)]
 pub struct LoadSpec<'a> {
     /// Application identifier (used for `<APP>__<SEG>__<KEY>` env prefix).
     pub app_name: &'a str,
-    /// Embedded defaults YAML (layer 1, lowest precedence).
+    /// Optional defaults YAML fragments (such as plugin `DEFAULTS_YAML` constants) merged in order
+    /// under `"defaults"` provenance before [`Self::defaults_yaml`].
+    pub defaults_fragments: Vec<&'a str>,
+    /// Embedded application defaults YAML (layer 1, merged over [`Self::defaults_fragments`]).
     pub defaults_yaml: &'a str,
     /// Optional system YAML (layer 2, overrides defaults and is overridden by user YAML).
     pub system_yaml: Option<NamedYaml<'a>>,
@@ -153,8 +193,9 @@ pub struct LoadSpec<'a> {
 }
 
 impl<'a> LoadSpec<'a> {
-    /// Constructs a [`LoadSpec`] with defaults, env map, and CLI overrides, with project trust
-    /// boundary enforcement enabled and [`EnvKeyCase::KebabCase`] environment mapping.
+    /// Constructs a [`LoadSpec`] with defaults, env map, and CLI overrides, with no defaults
+    /// fragments, project trust boundary enforcement enabled, and [`EnvKeyCase::KebabCase`]
+    /// environment mapping.
     #[must_use]
     pub fn new(
         app_name: &'a str,
@@ -164,6 +205,7 @@ impl<'a> LoadSpec<'a> {
     ) -> Self {
         Self {
             app_name,
+            defaults_fragments: Vec::new(),
             defaults_yaml,
             system_yaml: None,
             user_yaml: None,
@@ -173,6 +215,22 @@ impl<'a> LoadSpec<'a> {
             enforce_project_trust_boundary: true,
             env_key_case: EnvKeyCase::KebabCase,
         }
+    }
+
+    /// Appends one defaults YAML fragment (for example a plugin crate's `DEFAULTS_YAML`) merged
+    /// under `"defaults"` provenance before [`Self::defaults_yaml`].
+    #[must_use]
+    pub fn with_defaults_fragment(mut self, fragment: &'a str) -> Self {
+        self.defaults_fragments.push(fragment);
+        self
+    }
+
+    /// Appends multiple defaults YAML fragments in order, each merged under `"defaults"`
+    /// provenance before [`Self::defaults_yaml`].
+    #[must_use]
+    pub fn with_defaults_fragments(mut self, fragments: impl IntoIterator<Item = &'a str>) -> Self {
+        self.defaults_fragments.extend(fragments);
+        self
     }
 
     /// Sets the optional system configuration layer (between defaults and user YAML).
@@ -259,34 +317,39 @@ pub fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
 
 /// Pure 6-layer configuration loader for deterministic testing and library composition.
 ///
-/// Precedence order (lowest to highest): `defaults_yaml` -> `system_yaml` -> `user_yaml` ->
+/// Precedence order (lowest to highest): `defaults_fragments` (in order, under `"defaults"`
+/// provenance) -> `defaults_yaml` (also `"defaults"`) -> `system_yaml` -> `user_yaml` ->
 /// `project_yaml` -> `<APP>__<SEG>__<KEY>` environment variables -> repeatable `--set` overrides.
+///
+/// Every defaults fragment and YAML layer is parsed strictly (rejecting duplicate mapping keys and
+/// multi-document streams) and scanned for forbidden GitHub token prefixes.
 ///
 /// # Errors
 /// Returns [`ConfigError`] on invalid YAML, duplicate keys, multi-document streams, embedded
 /// secret prefixes, project trust-boundary violations, invalid `--set` syntax, or schema
 /// extraction errors (such as unknown fields under `#[serde(deny_unknown_fields)]`).
 pub fn load_from<T: DeserializeOwned>(spec: &LoadSpec<'_>) -> Result<Loaded<T>, ConfigError> {
-    let defaults_dict = parse_strict_yaml_dict("defaults", spec.defaults_yaml)?;
-    check_no_secrets("defaults", &defaults_dict)?;
+    let mut figment = Figment::new();
+    for fragment in &spec.defaults_fragments {
+        let fragment_dict = parse_checked_yaml_dict("defaults", fragment)?;
+        figment = figment.merge(DictProvider::new("defaults", fragment_dict));
+    }
 
-    let mut figment = Figment::new().merge(DictProvider::new("defaults", defaults_dict));
+    let defaults_dict = parse_checked_yaml_dict("defaults", spec.defaults_yaml)?;
+    figment = figment.merge(DictProvider::new("defaults", defaults_dict));
 
     if let Some(system) = spec.system_yaml {
-        let system_dict = parse_strict_yaml_dict(system.label, system.yaml)?;
-        check_no_secrets(system.label, &system_dict)?;
+        let system_dict = parse_checked_yaml_dict(system.label, system.yaml)?;
         figment = figment.merge(DictProvider::new(system.label, system_dict));
     }
 
     if let Some(user) = spec.user_yaml {
-        let user_dict = parse_strict_yaml_dict(user.label, user.yaml)?;
-        check_no_secrets(user.label, &user_dict)?;
+        let user_dict = parse_checked_yaml_dict(user.label, user.yaml)?;
         figment = figment.merge(DictProvider::new(user.label, user_dict));
     }
 
     if let Some(project) = spec.project_yaml {
-        let project_dict = parse_strict_yaml_dict(project.label, project.yaml)?;
-        check_no_secrets(project.label, &project_dict)?;
+        let project_dict = parse_checked_yaml_dict(project.label, project.yaml)?;
         if spec.enforce_project_trust_boundary {
             check_trust_boundary(project.label, &project_dict)?;
         }
@@ -478,6 +541,12 @@ fn env_prefix_for(app_name: &str) -> String {
             }
         })
         .collect()
+}
+
+fn parse_checked_yaml_dict(layer: &str, yaml: &str) -> Result<Dict, ConfigError> {
+    let dict = parse_strict_yaml_dict(layer, yaml)?;
+    check_no_secrets(layer, &dict)?;
+    Ok(dict)
 }
 
 fn parse_strict_yaml_dict(layer: &str, yaml: &str) -> Result<Dict, ConfigError> {
@@ -1239,5 +1308,175 @@ capabilities:
             load_from::<SnakeConfig>(&spec).unwrap_err(),
             ConfigError::Extract(_)
         ));
+    }
+
+    const FRAGMENT_ENV: &str = include_str!("../tests/fixtures/fragment_env.yaml");
+    const FRAGMENT_SECRETSPEC: &str = include_str!("../tests/fixtures/fragment_secretspec.yaml");
+    const FRAGMENT_APP_DEFAULTS: &str =
+        include_str!("../tests/fixtures/fragment_app_defaults.yaml");
+    const FRAGMENT_USER_OVERRIDE: &str =
+        include_str!("../tests/fixtures/fragment_user_override.yaml");
+    const FRAGMENT_PROJECT_OVERRIDE: &str =
+        include_str!("../tests/fixtures/fragment_project_override.yaml");
+    const FRAGMENT_DUPLICATE_KEY: &str =
+        include_str!("../tests/fixtures/fragment_duplicate_key.yaml");
+    const FRAGMENT_MULTI_DOC: &str = include_str!("../tests/fixtures/fragment_multi_doc.yaml");
+    const FRAGMENT_SECRET_TEMPLATE: &str =
+        include_str!("../tests/fixtures/fragment_secret_template.yaml");
+
+    #[test]
+    fn defaults_fragments_merge_before_app_defaults_with_defaults_provenance() {
+        let env = BTreeMap::new();
+        let spec = LoadSpec::new("example-app", FRAGMENT_APP_DEFAULTS, &env, &[])
+            .with_defaults_fragment(FRAGMENT_ENV)
+            .with_defaults_fragment(FRAGMENT_SECRETSPEC);
+
+        let loaded: Loaded<SampleConfig> = load_from(&spec).unwrap();
+        assert_eq!(
+            loaded.value.plugins.env.variables,
+            vec!["GH_TOKEN".to_owned(), "GITHUB_TOKEN".to_owned()]
+        );
+        assert_eq!(loaded.value.plugins.env.scopes, vec!["standard".to_owned()]);
+        assert_eq!(
+            loaded.value.plugins.env.reject_values,
+            vec!["credentinel-placeholder".to_owned()]
+        );
+        assert_eq!(loaded.value.plugins.secretspec.file, None);
+        assert_eq!(loaded.value.plugins.secretspec.secret, "GITHUB_TOKEN");
+        // App defaults override the fragment's `profile: default`, still under `"defaults"`.
+        assert_eq!(
+            loaded.value.plugins.secretspec.profile,
+            "app-default-profile"
+        );
+        assert_eq!(
+            loaded.value.capabilities.http_transport,
+            vec!["env".to_owned(), "secretspec".to_owned()]
+        );
+
+        for path in [
+            "plugins.env.variables",
+            "plugins.env.scopes",
+            "plugins.env.reject-values",
+            "plugins.secretspec.file",
+            "plugins.secretspec.secret",
+            "plugins.secretspec.profile",
+            "capabilities.http-transport",
+        ] {
+            assert_eq!(
+                loaded.provenance(path).as_deref(),
+                Some("defaults"),
+                "expected defaults provenance for `{path}`"
+            );
+        }
+
+        let rendered = loaded.render_annotated_yaml().unwrap();
+        assert!(rendered.contains("file: null  # defaults"));
+        assert!(rendered.contains("profile: app-default-profile  # defaults"));
+    }
+
+    #[test]
+    fn defaults_fragments_compose_across_all_six_layers_without_provenance_loss() {
+        let env = BTreeMap::from([(
+            "EXAMPLE_APP__PLUGINS__ENV__REJECT_VALUES".to_owned(),
+            "[env-placeholder]".to_owned(),
+        )]);
+        let cli = vec!["plugins.secretspec.secret=CLI_TOKEN".to_owned()];
+
+        let spec = LoadSpec::new("example-app", FRAGMENT_APP_DEFAULTS, &env, &cli)
+            .with_defaults_fragments([FRAGMENT_ENV, FRAGMENT_SECRETSPEC])
+            .with_system_yaml(NamedYaml {
+                label: "system: /etc/example-app/config.yaml",
+                yaml: KEBAB_SYSTEM,
+            })
+            .with_user_yaml(NamedYaml {
+                label: "user: ~/.config/example-app/config.yaml",
+                yaml: FRAGMENT_USER_OVERRIDE,
+            })
+            .with_project_yaml(NamedYaml {
+                label: "project: .example-app.yaml",
+                yaml: FRAGMENT_PROJECT_OVERRIDE,
+            })
+            .with_env_key_case(EnvKeyCase::KebabCase);
+
+        let loaded: Loaded<SampleConfig> = load_from(&spec).unwrap();
+        // Untouched fragment key keeps `"defaults"` provenance.
+        assert_eq!(loaded.value.plugins.env.scopes, vec!["standard".to_owned()]);
+        assert_eq!(
+            loaded.provenance("plugins.env.scopes").as_deref(),
+            Some("defaults")
+        );
+        // System layer overrides defaults.
+        assert_eq!(
+            loaded.value.plugins.secretspec.file.as_deref(),
+            Some("/etc/secretspec/github.toml")
+        );
+        assert_eq!(
+            loaded.provenance("plugins.secretspec.file").as_deref(),
+            Some("system: /etc/example-app/config.yaml")
+        );
+        // User layer overrides fragment & system keys.
+        assert_eq!(
+            loaded.value.plugins.env.variables,
+            vec!["CUSTOM_GH_TOKEN".to_owned()]
+        );
+        assert_eq!(
+            loaded.provenance("plugins.env.variables").as_deref(),
+            Some("user: ~/.config/example-app/config.yaml")
+        );
+        assert_eq!(loaded.value.plugins.secretspec.profile, "user-profile");
+        assert_eq!(
+            loaded.provenance("plugins.secretspec.profile").as_deref(),
+            Some("user: ~/.config/example-app/config.yaml")
+        );
+        // Env layer overrides system/defaults.
+        assert_eq!(
+            loaded.value.plugins.env.reject_values,
+            vec!["env-placeholder".to_owned()]
+        );
+        assert_eq!(
+            loaded.provenance("plugins.env.reject-values").as_deref(),
+            Some("env: EXAMPLE_APP__PLUGINS__ENV__REJECT_VALUES")
+        );
+        // CLI overrides project layer.
+        assert_eq!(loaded.value.plugins.secretspec.secret, "CLI_TOKEN");
+        assert_eq!(
+            loaded.provenance("plugins.secretspec.secret").as_deref(),
+            Some("cli: --set")
+        );
+    }
+
+    #[test]
+    fn defaults_fragments_enforce_strict_yaml_and_secret_scanning() {
+        let env = BTreeMap::new();
+
+        let dup_spec = LoadSpec::new("example-app", FRAGMENT_APP_DEFAULTS, &env, &[])
+            .with_defaults_fragments([FRAGMENT_ENV, FRAGMENT_DUPLICATE_KEY]);
+        assert!(matches!(
+            load_from::<SampleConfig>(&dup_spec).unwrap_err(),
+            ConfigError::DuplicateKey { ref layer, ref key }
+                if layer == "defaults" && key == "plugins.secretspec.profile"
+        ));
+
+        let multi_spec = LoadSpec::new("example-app", FRAGMENT_APP_DEFAULTS, &env, &[])
+            .with_defaults_fragments([FRAGMENT_ENV, FRAGMENT_MULTI_DOC]);
+        assert!(matches!(
+            load_from::<SampleConfig>(&multi_spec).unwrap_err(),
+            ConfigError::MultiDocument { ref layer } if layer == "defaults"
+        ));
+
+        let secret_yaml =
+            FRAGMENT_SECRET_TEMPLATE.replace("TOKEN_PLACEHOLDER", "ghp_syntheticsecretvalue999");
+        let secret_spec = LoadSpec::new("example-app", FRAGMENT_APP_DEFAULTS, &env, &[])
+            .with_defaults_fragments([FRAGMENT_ENV, secret_yaml.as_str()]);
+        let err = load_from::<SampleConfig>(&secret_spec).unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::SecretDetected {
+                ref layer,
+                prefix: "ghp_",
+                ..
+            } if layer == "defaults"
+        ));
+        assert!(!err.to_string().contains("syntheticsecretvalue999"));
     }
 }

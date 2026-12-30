@@ -1,0 +1,9 @@
+plugins:
+  env:
+    variables:
+      - GH_TOKEN
+      - GITHUB_TOKEN
+    scopes:
+      - standard
+    reject-values:
+      - credentinel-placeholder

@@ -1,0 +1,3 @@
+plugins:
+  secretspec:
+    file: /tmp/untrusted.toml

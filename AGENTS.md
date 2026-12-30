@@ -5,11 +5,11 @@ This repository is a Cargo workspace with six crates providing layered YAML conf
 
 ## Layout
 
-- **`crates/cli-plugin-config`:** layered XDG YAML configuration facade over `figment`, `etcetera`, and `serde_yaml_ng` with optional system layer and configurable environment key casing (`kebab-case` or `snake_case`).
+- **`crates/cli-plugin-config`:** layered XDG YAML configuration facade over `figment`, `etcetera`, and `serde_yaml_ng` with composable defaults fragments (`LoadSpec::with_defaults_fragment` / `with_defaults_fragments`), optional system layer, and configurable environment key casing (`kebab-case` or `snake_case`).
 - **`crates/cli-auth-traits`:** pure capability traits (`TokenResolver`, `HttpTransport`, `ChildCredentials`, `CommandElevator`, `NixAccessToken`, `AuthPreflight`), token adapters (`TokenTransport`, `TokenNixAccess`, `TokenChildEnv`), serializable non-secret plan/preflight metadata, secret wrappers, and feature-gated `testing` doubles (`MemoryProbe`, `FakeEffects`) with zero HTTP or async dependencies.
-- **`crates/cli-plugin-credentinel`:** zero-secret Unix-socket proxy plugin (`gh.sock`/`git.sock`) implementing `HttpTransport`, `ChildCredentials`, `NixAccessToken`, and `AuthPreflight`.
-- **`crates/cli-plugin-env`:** scope-limited environment token plugin (`GH_TOKEN`/`GITHUB_TOKEN`) with placeholder rejection.
-- **`crates/cli-plugin-secretspec`:** SecretSpec planner using `toml`, memoized `secretspec get`, `secretspec run`, and child environment sanitization.
+- **`crates/cli-plugin-credentinel`:** zero-secret Unix-socket proxy plugin (`gh.sock`/`git.sock`) implementing `HttpTransport`, `ChildCredentials`, `NixAccessToken`, and `AuthPreflight`, exporting `DEFAULTS_YAML` from `config/credentinel.default.yaml`.
+- **`crates/cli-plugin-env`:** scope-limited environment token plugin (`GH_TOKEN`/`GITHUB_TOKEN`) with placeholder rejection, exporting `DEFAULTS_YAML` from `config/env.default.yaml`.
+- **`crates/cli-plugin-secretspec`:** SecretSpec planner using `toml`, memoized `secretspec get`, `secretspec run`, and child environment sanitization, exporting `DEFAULTS_YAML` from `config/secretspec.default.yaml`.
 - **`crates/cli-auth-octocrab`:** adapter turning `TransportSpec` into an `octocrab::Octocrab` client for direct TLS bearer auth or HTTP/1.1 over a Unix socket.
 - **`nix/crane-checks.nix`:** exported `mkCraneChecks` helper for Rust Crane flakes.
 - **`tests/crane-checks.nix`:** Nix evaluation test suite for `mkCraneChecks`, wired in `dev/flake-module.nix`.

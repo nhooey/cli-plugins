@@ -13,6 +13,14 @@ use cli_auth_traits::{
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
+/// Shipped YAML defaults fragment for `plugins.env`.
+///
+/// Loaded at compile time from `config/env.default.yaml` and kept in sync with
+/// [`EnvPluginConfig::default`]. Compose into `cli_plugin_config::LoadSpec` via
+/// `LoadSpec::with_defaults_fragment` or `LoadSpec::with_defaults_fragments` ahead of an
+/// application's shipped defaults file.
+pub const DEFAULTS_YAML: &str = include_str!("../config/env.default.yaml");
+
 /// Configuration schema for `plugins.env`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -220,5 +228,85 @@ impl AuthPreflight for EnvPlugin {
             }
         }
         findings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use cli_plugin_config::{ConfigError, LoadSpec, NamedYaml, load_from};
+
+    use super::*;
+
+    const USER_OVERRIDE_YAML: &str = include_str!("../tests/fixtures/user_override.yaml");
+    const PROJECT_UNTRUSTED_REJECT_VALUES_YAML: &str =
+        include_str!("../tests/fixtures/project_untrusted_reject_values.yaml");
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "kebab-case")]
+    struct PluginOnlyConfig {
+        plugins: PluginsSection,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "kebab-case")]
+    struct PluginsSection {
+        env: EnvPluginConfig,
+    }
+
+    #[test]
+    fn exported_defaults_yaml_matches_default_struct_and_supports_sparse_overrides() {
+        let env_vars = BTreeMap::new();
+        let spec = LoadSpec::new("example-cli", DEFAULTS_YAML, &env_vars, &[]);
+        let loaded = load_from::<PluginOnlyConfig>(&spec).unwrap();
+        assert_eq!(loaded.value.plugins.env, EnvPluginConfig::default());
+
+        for path in [
+            "plugins.env.variables",
+            "plugins.env.scopes",
+            "plugins.env.reject-values",
+        ] {
+            assert_eq!(loaded.provenance(path).as_deref(), Some("defaults"));
+        }
+
+        let overridden = load_from::<PluginOnlyConfig>(&spec.with_user_yaml(NamedYaml {
+            label: "user: ~/.config/example-cli/config.yaml",
+            yaml: USER_OVERRIDE_YAML,
+        }))
+        .unwrap();
+        assert_eq!(
+            overridden.value.plugins.env.variables,
+            vec!["CUSTOM_GH_TOKEN".to_owned()]
+        );
+        assert_eq!(overridden.value.plugins.env.scopes, vec![Scope::Standard]);
+        assert_eq!(
+            overridden.value.plugins.env.reject_values,
+            vec!["credentinel-placeholder".to_owned()]
+        );
+        assert_eq!(
+            overridden.provenance("plugins.env.variables").as_deref(),
+            Some("user: ~/.config/example-cli/config.yaml")
+        );
+        assert_eq!(
+            overridden.provenance("plugins.env.scopes").as_deref(),
+            Some("defaults")
+        );
+        assert_eq!(
+            overridden
+                .provenance("plugins.env.reject-values")
+                .as_deref(),
+            Some("defaults")
+        );
+
+        let untrusted = LoadSpec::new("example-cli", DEFAULTS_YAML, &env_vars, &[])
+            .with_project_yaml(NamedYaml {
+                label: "project: .example-cli.yaml",
+                yaml: PROJECT_UNTRUSTED_REJECT_VALUES_YAML,
+            });
+        assert!(matches!(
+            load_from::<PluginOnlyConfig>(&untrusted).unwrap_err(),
+            ConfigError::TrustBoundaryViolation { .. }
+        ));
     }
 }
