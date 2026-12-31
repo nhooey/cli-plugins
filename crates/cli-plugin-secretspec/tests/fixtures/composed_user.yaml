@@ -1,0 +1,9 @@
+plugins:
+  credentinel:
+    git-socket: null
+  env:
+    variables:
+      - CUSTOM_GH_TOKEN
+  secretspec:
+    profiles:
+      merge: user-merge

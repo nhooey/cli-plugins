@@ -1,0 +1,10 @@
+capabilities:
+  http-transport:
+    - credentinel
+    - none
+  child-credentials:
+    - credentinel
+    - none
+  nix-access-token:
+    - credentinel
+    - none

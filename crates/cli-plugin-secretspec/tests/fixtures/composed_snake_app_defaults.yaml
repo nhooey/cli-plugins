@@ -1,0 +1,8 @@
+storage:
+  db_path: /var/lib/example/default.db
+  max_connections: 16
+capabilities:
+  http-transport:
+    - credentinel
+    - env
+    - secretspec

@@ -13,3 +13,6 @@ workspace = true
 cli-auth-traits.workspace = true
 secrecy.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+cli-plugin-config.workspace = true

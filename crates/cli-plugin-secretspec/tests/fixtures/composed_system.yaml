@@ -1,0 +1,9 @@
+plugins:
+  credentinel:
+    socket-dir: /run/credentinel
+  secretspec:
+    file: /etc/secretspec/github.toml
+capabilities:
+  http-transport:
+    - credentinel
+    - secretspec

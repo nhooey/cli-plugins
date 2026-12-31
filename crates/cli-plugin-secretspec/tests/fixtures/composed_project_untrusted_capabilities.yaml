@@ -1,0 +1,3 @@
+capabilities:
+  http-transport:
+    - env

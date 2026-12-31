@@ -1,0 +1,6 @@
+app:
+  default-branch: trunk
+plugins:
+  secretspec:
+    profiles:
+      standard: project-standard

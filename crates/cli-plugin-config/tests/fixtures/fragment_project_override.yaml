@@ -1,0 +1,3 @@
+plugins:
+  secretspec:
+    secret: PROJECT_TOKEN

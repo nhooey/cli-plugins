@@ -1,0 +1,22 @@
+app:
+  default-branch: main
+  timeout-seconds: 30
+plugins:
+  secretspec:
+    profiles:
+      merge: app-custom-merge
+capabilities:
+  http-transport:
+    - credentinel
+    - env
+    - secretspec
+  child-credentials:
+    - credentinel
+    - env
+    - secretspec
+  command-elevator:
+    - secretspec
+  nix-access-token:
+    - credentinel
+    - env
+    - secretspec

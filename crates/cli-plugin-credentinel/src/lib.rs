@@ -20,6 +20,15 @@ use cli_auth_traits::{
 use cli_plugin_config::expand_tilde;
 use serde::{Deserialize, Serialize};
 
+/// Shipped YAML defaults fragment for `plugins.credentinel`.
+///
+/// Loaded at compile time from `config/credentinel.default.yaml` and kept in sync with
+/// [`CredentinelPluginConfig::default`]. Compose into [`cli_plugin_config::LoadSpec`] via
+/// [`cli_plugin_config::LoadSpec::with_defaults_fragment`] or
+/// [`cli_plugin_config::LoadSpec::with_defaults_fragments`] ahead of an application's shipped
+/// defaults file.
+pub const DEFAULTS_YAML: &str = include_str!("../config/credentinel.default.yaml");
+
 /// Real GitHub token prefixes forbidden in [`CredentinelPluginConfig::placeholder`].
 const FORBIDDEN_SECRET_PREFIXES: &[&str] = &["ghp_", "github_pat_", "ghs_", "gho_"];
 
@@ -763,8 +772,12 @@ mod tests {
     use cli_auth_traits::{Chain, NonePlugin, Reason, nix_env};
     use cli_plugin_config::{ConfigError, LoadSpec, NamedYaml, load_from};
 
-    const CREDENTINEL_DEFAULTS_YAML: &str =
-        include_str!("../tests/fixtures/credentinel_defaults.yaml");
+    const CAPABILITIES_DEFAULTS_YAML: &str =
+        include_str!("../tests/fixtures/capabilities_defaults.yaml");
+    const USER_UNSET_GIT_SOCKET_YAML: &str =
+        include_str!("../tests/fixtures/user_unset_git_socket.yaml");
+    const PROJECT_UNTRUSTED_SOCKET_DIR_YAML: &str =
+        include_str!("../tests/fixtures/project_untrusted_socket_dir.yaml");
 
     fn std_req() -> AuthRequest {
         AuthRequest {
@@ -1128,6 +1141,70 @@ mod tests {
     }
 
     #[test]
+    fn exported_defaults_yaml_matches_default_struct_and_supports_sparse_overrides() {
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields, rename_all = "kebab-case")]
+        struct PluginOnlyConfig {
+            plugins: PluginsSection,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields, rename_all = "kebab-case")]
+        struct PluginsSection {
+            credentinel: CredentinelPluginConfig,
+        }
+
+        let env_vars = BTreeMap::new();
+        let base_spec = LoadSpec::new("example-cli", DEFAULTS_YAML, &env_vars, &[]);
+        let loaded = load_from::<PluginOnlyConfig>(&base_spec).unwrap();
+        assert_eq!(
+            loaded.value.plugins.credentinel,
+            CredentinelPluginConfig::default()
+        );
+        for path in [
+            "plugins.credentinel.socket-dir",
+            "plugins.credentinel.gh-socket",
+            "plugins.credentinel.git-socket",
+            "plugins.credentinel.gh-config-dir",
+            "plugins.credentinel.placeholder",
+            "plugins.credentinel.api-base",
+            "plugins.credentinel.scopes",
+        ] {
+            assert_eq!(loaded.provenance(path).as_deref(), Some("defaults"));
+        }
+
+        let overridden_spec = base_spec.with_user_yaml(NamedYaml {
+            label: "user: ~/.config/example-cli/config.yaml",
+            yaml: USER_UNSET_GIT_SOCKET_YAML,
+        });
+        let overridden = load_from::<PluginOnlyConfig>(&overridden_spec).unwrap();
+        assert_eq!(
+            overridden.value.plugins.credentinel.socket_dir,
+            "/run/credentinel"
+        );
+        assert_eq!(overridden.value.plugins.credentinel.git_socket, None);
+        assert_eq!(overridden.value.plugins.credentinel.gh_socket, "gh.sock");
+        assert_eq!(
+            overridden
+                .provenance("plugins.credentinel.socket-dir")
+                .as_deref(),
+            Some("user: ~/.config/example-cli/config.yaml")
+        );
+        assert_eq!(
+            overridden
+                .provenance("plugins.credentinel.git-socket")
+                .as_deref(),
+            Some("user: ~/.config/example-cli/config.yaml")
+        );
+        assert_eq!(
+            overridden
+                .provenance("plugins.credentinel.gh-socket")
+                .as_deref(),
+            Some("defaults")
+        );
+    }
+
+    #[test]
     fn debug_output_contains_no_secret_material_and_loads_via_cli_plugin_config() {
         #[derive(Debug, Deserialize)]
         #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -1143,7 +1220,8 @@ mod tests {
         }
 
         let env_vars = BTreeMap::new();
-        let spec = LoadSpec::new("example-cli", CREDENTINEL_DEFAULTS_YAML, &env_vars, &[]);
+        let spec = LoadSpec::new("example-cli", CAPABILITIES_DEFAULTS_YAML, &env_vars, &[])
+            .with_defaults_fragment(DEFAULTS_YAML);
         let loaded = load_from::<RootConfig>(&spec).unwrap();
         assert_eq!(
             loaded.value.plugins.credentinel,
@@ -1152,6 +1230,16 @@ mod tests {
         assert_eq!(
             loaded.value.capabilities.get("http-transport").unwrap(),
             &vec!["credentinel".to_owned(), "none".to_owned()]
+        );
+        assert_eq!(
+            loaded
+                .provenance("plugins.credentinel.socket-dir")
+                .as_deref(),
+            Some("defaults")
+        );
+        assert_eq!(
+            loaded.provenance("capabilities.http-transport").as_deref(),
+            Some("defaults")
         );
 
         let plugin = CredentinelPlugin::new(loaded.value.plugins.credentinel);
@@ -1162,7 +1250,7 @@ mod tests {
         // Trust boundary rejects project overrides of plugins.credentinel.*.
         let untrusted = spec.with_project_yaml(NamedYaml {
             label: "project: .example.yaml",
-            yaml: "plugins:\n  credentinel:\n    socket-dir: /tmp/untrusted\n",
+            yaml: PROJECT_UNTRUSTED_SOCKET_DIR_YAML,
         });
         assert!(matches!(
             load_from::<RootConfig>(&untrusted).unwrap_err(),

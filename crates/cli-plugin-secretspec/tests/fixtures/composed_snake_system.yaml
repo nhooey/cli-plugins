@@ -1,0 +1,5 @@
+storage:
+  db_path: /etc/example/system.db
+plugins:
+  secretspec:
+    file: /etc/secretspec/github.toml

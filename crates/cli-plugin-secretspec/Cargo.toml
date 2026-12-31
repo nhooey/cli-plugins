@@ -18,4 +18,5 @@ toml.workspace = true
 
 [dev-dependencies]
 cli-auth-traits = { workspace = true, features = ["testing"] }
+cli-plugin-credentinel.workspace = true
 cli-plugin-env.workspace = true

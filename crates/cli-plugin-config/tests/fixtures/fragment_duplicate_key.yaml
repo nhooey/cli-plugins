@@ -1,0 +1,4 @@
+plugins:
+  secretspec:
+    profile: first
+    profile: second

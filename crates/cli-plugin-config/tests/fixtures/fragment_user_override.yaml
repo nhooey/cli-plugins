@@ -1,0 +1,6 @@
+plugins:
+  secretspec:
+    profile: user-profile
+  env:
+    variables:
+      - CUSTOM_GH_TOKEN
