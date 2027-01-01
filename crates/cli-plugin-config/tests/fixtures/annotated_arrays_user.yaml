@@ -1,0 +1,55 @@
+tasks:
+  - id: alpha
+    priority: 10
+    enabled: true
+    ratio: 1.5
+    note: null
+    description: "First pass: clean # cache, [fast]"
+    script: |
+      set -eu
+      echo alpha
+    trailing_blank: |+
+      keep trailing newline
+
+    command:
+      - /bin/sh
+      - -c
+      - echo alpha
+    tags: []
+    labels: {}
+    env:
+      MODE: fast
+      RETRIES: "3"
+      FLAG: "true"
+      nested:
+        depth: 2
+        list:
+          - x
+          - y
+    steps:
+      - name: prepare
+        args:
+          - --quiet
+      - name: run
+        env:
+          VERBOSE: "1"
+    grid:
+      - [a, b]
+      - [c, d]
+  - id: beta
+    priority: 20
+    enabled: false
+    command:
+      - /bin/sh
+      - -c
+      - echo beta
+nested:
+  items:
+    - plain-item
+    - {}
+    - name: inline-map
+      values:
+        - 1
+        - 2
+    - - inner-a
+      - inner-b

@@ -1,0 +1,21 @@
+empty_list: []
+empty_map: {}
+scalar_list: [alpha, beta]
+mixed_scalars:
+  - plain
+  - "a, b"
+  - "true"
+  - "42"
+  - "line1\nline2"
+  - null
+  - true
+  - 7
+  - 2.5
+matrix:
+  - [1, 2]
+  - [3, 4]
+tasks: []
+nested:
+  before: true
+  items: []
+  z_after: "keep: me # intact"

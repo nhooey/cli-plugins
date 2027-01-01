@@ -281,12 +281,15 @@ impl<T> Loaded<T> {
 
     /// Renders the effective merged configuration as YAML with `# <origin>` comments on every leaf.
     ///
+    /// Empty arrays and arrays of scalars render inline as flow sequences, while arrays containing
+    /// maps or nested arrays render as lossless block YAML under the list's provenance comment.
+    ///
     /// # Errors
-    /// Returns [`ConfigError::Extract`] if the merged value tree cannot be extracted.
+    /// Returns [`ConfigError::Extract`] if the merged value tree cannot be extracted or serialized.
     pub fn render_annotated_yaml(&self) -> Result<String, ConfigError> {
         let root: Dict = self.figment.extract().map_err(Box::new)?;
         let mut out = String::new();
-        render_dict(&root, "", 0, &self.figment, &mut out);
+        render_dict(&root, "", 0, &self.figment, &mut out)?;
         Ok(out)
     }
 }
@@ -827,7 +830,13 @@ fn insert_nested(dict: &mut Dict, segments: &[String], value: Value) {
     }
 }
 
-fn render_dict(dict: &Dict, prefix: &str, indent: usize, figment: &Figment, out: &mut String) {
+fn render_dict(
+    dict: &Dict,
+    prefix: &str,
+    indent: usize,
+    figment: &Figment,
+    out: &mut String,
+) -> Result<(), ConfigError> {
     let pad = " ".repeat(indent);
     for (key, value) in dict {
         let path = if prefix.is_empty() {
@@ -835,12 +844,24 @@ fn render_dict(dict: &Dict, prefix: &str, indent: usize, figment: &Figment, out:
         } else {
             format!("{prefix}.{key}")
         };
+        let rendered_key = format_yaml_inline_str(key, false, &path)?;
         match value {
             Value::Dict(_, nested) if !nested.is_empty() => {
                 out.push_str(&pad);
-                out.push_str(key);
+                out.push_str(&rendered_key);
                 out.push_str(":\n");
-                render_dict(nested, &path, indent + 2, figment, out);
+                render_dict(nested, &path, indent + 2, figment, out)?;
+            }
+            Value::Array(_, items) if !items.iter().all(is_yaml_scalar) => {
+                let origin = figment
+                    .find_metadata(&path)
+                    .map_or("unknown", |meta| meta.name.as_ref());
+                out.push_str(&pad);
+                out.push_str(&rendered_key);
+                out.push_str(":  # ");
+                out.push_str(origin);
+                out.push('\n');
+                render_yaml_block_array(items, indent + 2, &path, out)?;
             }
             leaf @ (Value::String(..)
             | Value::Char(..)
@@ -849,58 +870,209 @@ fn render_dict(dict: &Dict, prefix: &str, indent: usize, figment: &Figment, out:
             | Value::Empty(..)
             | Value::Dict(..)
             | Value::Array(..)) => {
-                let rendered_val = format_yaml_leaf(leaf);
-                let line = format!("{pad}{key}: {rendered_val}");
+                let rendered_val = format_yaml_leaf(leaf, &path)?;
                 let origin = figment
                     .find_metadata(&path)
                     .map_or("unknown", |meta| meta.name.as_ref());
-                out.push_str(&line);
+                out.push_str(&pad);
+                out.push_str(&rendered_key);
+                out.push_str(": ");
+                out.push_str(&rendered_val);
                 out.push_str("  # ");
                 out.push_str(origin);
                 out.push('\n');
             }
         }
     }
+    Ok(())
 }
 
-fn format_yaml_leaf(value: &Value) -> String {
+fn is_yaml_scalar(value: &Value) -> bool {
     match value {
-        Value::String(_, s) => {
-            if s.is_empty()
-                || s.contains([':', '#', '\n', '\r', '"', '\'', '{', '}', '[', ']'])
-                || s.starts_with([' ', '-', '?', '*', '&', '!', '%', '@', '`'])
-                || matches!(s.as_str(), "true" | "false" | "null" | "~")
-            {
-                format!("{s:?}")
+        Value::String(..)
+        | Value::Char(..)
+        | Value::Bool(..)
+        | Value::Num(..)
+        | Value::Empty(..) => true,
+        Value::Array(..) | Value::Dict(..) => false,
+    }
+}
+
+fn figment_value_to_yaml(value: &Value) -> serde_yaml_ng::Value {
+    match value {
+        Value::String(_, s) => serde_yaml_ng::Value::String(s.clone()),
+        Value::Char(_, c) => serde_yaml_ng::Value::String(c.to_string()),
+        Value::Bool(_, b) => serde_yaml_ng::Value::Bool(*b),
+        Value::Num(_, num) => figment_num_to_yaml(*num),
+        Value::Empty(_, _) => serde_yaml_ng::Value::Null,
+        Value::Array(_, items) => {
+            serde_yaml_ng::Value::Sequence(items.iter().map(figment_value_to_yaml).collect())
+        }
+        Value::Dict(_, dict) => {
+            let mapping = dict
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        serde_yaml_ng::Value::String(k.clone()),
+                        figment_value_to_yaml(v),
+                    )
+                })
+                .collect();
+            serde_yaml_ng::Value::Mapping(mapping)
+        }
+    }
+}
+
+fn figment_num_to_yaml(num: figment::value::Num) -> serde_yaml_ng::Value {
+    use figment::value::Num;
+    use serde_yaml_ng::{Number, Value as YamlValue};
+
+    match num {
+        Num::I8(v) => YamlValue::Number(Number::from(v)),
+        Num::I16(v) => YamlValue::Number(Number::from(v)),
+        Num::I32(v) => YamlValue::Number(Number::from(v)),
+        Num::I64(v) => YamlValue::Number(Number::from(v)),
+        Num::ISize(v) => YamlValue::Number(Number::from(v)),
+        Num::I128(v) => {
+            if let Ok(i) = i64::try_from(v) {
+                YamlValue::Number(Number::from(i))
+            } else if let Ok(u) = u64::try_from(v) {
+                YamlValue::Number(Number::from(u))
             } else {
-                s.clone()
+                YamlValue::String(v.to_string())
             }
         }
-        Value::Bool(_, b) => b.to_string(),
-        Value::Char(_, c) => format!("{c:?}"),
-        Value::Num(_, n) => match n {
-            figment::value::Num::I8(v) => v.to_string(),
-            figment::value::Num::I16(v) => v.to_string(),
-            figment::value::Num::I32(v) => v.to_string(),
-            figment::value::Num::I64(v) => v.to_string(),
-            figment::value::Num::I128(v) => v.to_string(),
-            figment::value::Num::ISize(v) => v.to_string(),
-            figment::value::Num::U8(v) => v.to_string(),
-            figment::value::Num::U16(v) => v.to_string(),
-            figment::value::Num::U32(v) => v.to_string(),
-            figment::value::Num::U64(v) => v.to_string(),
-            figment::value::Num::U128(v) => v.to_string(),
-            figment::value::Num::USize(v) => v.to_string(),
-            figment::value::Num::F32(v) => v.to_string(),
-            figment::value::Num::F64(v) => v.to_string(),
-        },
-        Value::Empty(_, _) => "null".to_owned(),
-        Value::Array(_, items) => {
-            let rendered: Vec<String> = items.iter().map(format_yaml_leaf).collect();
-            format!("[{}]", rendered.join(", "))
+        Num::U8(v) => YamlValue::Number(Number::from(v)),
+        Num::U16(v) => YamlValue::Number(Number::from(v)),
+        Num::U32(v) => YamlValue::Number(Number::from(v)),
+        Num::U64(v) => YamlValue::Number(Number::from(v)),
+        Num::USize(v) => YamlValue::Number(Number::from(v)),
+        Num::U128(v) => {
+            if let Ok(u) = u64::try_from(v) {
+                YamlValue::Number(Number::from(u))
+            } else {
+                YamlValue::String(v.to_string())
+            }
         }
-        Value::Dict(_, _) => "{}".to_owned(),
+        Num::F32(v) => YamlValue::Number(Number::from(v)),
+        Num::F64(v) => YamlValue::Number(Number::from(v)),
     }
+}
+
+fn serialize_yaml_value(value: &serde_yaml_ng::Value, path: &str) -> Result<String, ConfigError> {
+    serde_yaml_ng::to_string(value).map_err(|err| {
+        ConfigError::Extract(Box::new(FigmentError::from(format!(
+            "failed to serialize YAML at `{path}`: {err}"
+        ))))
+    })
+}
+
+fn render_yaml_block_array(
+    items: &[Value],
+    indent: usize,
+    path: &str,
+    out: &mut String,
+) -> Result<(), ConfigError> {
+    let seq = serde_yaml_ng::Value::Sequence(items.iter().map(figment_value_to_yaml).collect());
+    let serialized = serialize_yaml_value(&seq, path)?;
+    let pad = " ".repeat(indent);
+    for line in serialized.lines() {
+        if !line.is_empty() {
+            out.push_str(&pad);
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    Ok(())
+}
+
+fn format_yaml_leaf(value: &Value, path: &str) -> Result<String, ConfigError> {
+    format_yaml_flow_value(value, false, path)
+}
+
+fn format_yaml_flow_value(value: &Value, in_flow: bool, path: &str) -> Result<String, ConfigError> {
+    match value {
+        Value::String(_, s) => format_yaml_inline_str(s, in_flow, path),
+        Value::Char(_, c) => {
+            let mut buf = [0u8; 4];
+            format_yaml_inline_str(c.encode_utf8(&mut buf), in_flow, path)
+        }
+        Value::Bool(_, _) | Value::Num(_, _) | Value::Empty(_, _) => {
+            let yaml_val = figment_value_to_yaml(value);
+            let rendered = serialize_yaml_value(&yaml_val, path)?;
+            Ok(rendered.trim_end_matches('\n').to_owned())
+        }
+        Value::Array(_, items) => {
+            let rendered: Vec<String> = items
+                .iter()
+                .map(|item| format_yaml_flow_value(item, true, path))
+                .collect::<Result<_, _>>()?;
+            Ok(format!("[{}]", rendered.join(", ")))
+        }
+        Value::Dict(_, dict) => {
+            if dict.is_empty() {
+                return Ok("{}".to_owned());
+            }
+            let rendered: Vec<String> = dict
+                .iter()
+                .map(|(k, v)| {
+                    let key_str = format_yaml_inline_str(k, true, path)?;
+                    let val_str = format_yaml_flow_value(v, true, path)?;
+                    Ok(format!("{key_str}: {val_str}"))
+                })
+                .collect::<Result<_, ConfigError>>()?;
+            Ok(format!("{{{}}}", rendered.join(", ")))
+        }
+    }
+}
+
+fn format_yaml_inline_str(s: &str, in_flow: bool, path: &str) -> Result<String, ConfigError> {
+    if s.contains(['\n', '\r']) {
+        return Ok(yaml_double_quote(s));
+    }
+    let rendered = serialize_yaml_value(&serde_yaml_ng::Value::String(s.to_owned()), path)?;
+    let trimmed = rendered.trim_end_matches('\n');
+    let is_single_line = !trimmed.contains('\n');
+    let is_quoted = (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+        || (trimmed.starts_with('"') && trimmed.ends_with('"'));
+    let needs_flow_quotes = in_flow && !is_quoted && trimmed.contains([',', '[', ']', '{', '}']);
+    if is_single_line && !needs_flow_quotes {
+        Ok(trimmed.to_owned())
+    } else {
+        Ok(yaml_double_quote(s))
+    }
+}
+
+fn yaml_double_quote(s: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\0' => out.push_str("\\0"),
+            '\u{0007}' => out.push_str("\\a"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{000B}' => out.push_str("\\v"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '\u{001B}' => out.push_str("\\e"),
+            '\u{0085}' => out.push_str("\\N"),
+            '\u{2028}' => out.push_str("\\L"),
+            '\u{2029}' => out.push_str("\\P"),
+            c if c.is_control() => {
+                let code = u32::from(c);
+                let _ = write!(out, "\\x{code:02x}");
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]
@@ -1478,5 +1650,264 @@ capabilities:
             } if layer == "defaults"
         ));
         assert!(!err.to_string().contains("syntheticsecretvalue999"));
+    }
+
+    const ANNOTATED_ARRAYS_DEFAULTS: &str =
+        include_str!("../tests/fixtures/annotated_arrays_defaults.yaml");
+    const ANNOTATED_ARRAYS_USER: &str =
+        include_str!("../tests/fixtures/annotated_arrays_user.yaml");
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    struct AnnotatedArraysConfig {
+        empty_list: Vec<String>,
+        empty_map: BTreeMap<String, String>,
+        scalar_list: Vec<String>,
+        mixed_scalars: Vec<serde_yaml_ng::Value>,
+        matrix: Vec<Vec<u32>>,
+        tasks: Vec<AnnotatedTask>,
+        nested: AnnotatedNested,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    struct AnnotatedTask {
+        id: String,
+        priority: u32,
+        enabled: bool,
+        #[serde(default)]
+        ratio: Option<f64>,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        script: Option<String>,
+        #[serde(default)]
+        trailing_blank: Option<String>,
+        command: Vec<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        labels: BTreeMap<String, String>,
+        #[serde(default)]
+        env: BTreeMap<String, serde_yaml_ng::Value>,
+        #[serde(default)]
+        steps: Vec<AnnotatedStep>,
+        #[serde(default)]
+        grid: Vec<Vec<String>>,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    struct AnnotatedStep {
+        name: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    struct AnnotatedNested {
+        before: bool,
+        items: Vec<serde_yaml_ng::Value>,
+        z_after: String,
+    }
+
+    #[test]
+    fn render_annotated_yaml_empty_and_scalar_arrays_round_trip() {
+        let env = BTreeMap::new();
+        let spec = LoadSpec::new("example-app", ANNOTATED_ARRAYS_DEFAULTS, &env, &[])
+            .with_env_key_case(EnvKeyCase::SnakeCase);
+        let loaded: Loaded<AnnotatedArraysConfig> = load_from(&spec).unwrap();
+
+        let rendered = loaded.render_annotated_yaml().unwrap();
+
+        assert!(
+            rendered.contains("empty_list: []  # defaults\n"),
+            "expected empty_list inline:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("empty_map: {}  # defaults\n"),
+            "expected empty_map inline:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("scalar_list: [alpha, beta]  # defaults\n"),
+            "expected scalar_list inline:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("tasks: []  # defaults\n"),
+            "expected empty tasks inline:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("  items: []  # defaults\n"),
+            "expected nested empty items inline:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("matrix:  # defaults\n"),
+            "expected nested array matrix rendered as block YAML:\n{rendered}"
+        );
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("mixed_scalars: [") && line.ends_with("  # defaults")),
+            "expected scalar-only mixed_scalars on one flow line:\n{rendered}"
+        );
+
+        let reparsed_typed: AnnotatedArraysConfig = serde_yaml_ng::from_str(&rendered).unwrap();
+        assert_eq!(reparsed_typed, loaded.value);
+
+        let expected_yaml: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(ANNOTATED_ARRAYS_DEFAULTS).unwrap();
+        let reparsed_yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&rendered).unwrap();
+        assert_eq!(reparsed_yaml, expected_yaml);
+    }
+
+    #[test]
+    fn render_annotated_yaml_arrays_of_dicts_and_nested_structures_round_trip() {
+        let env = BTreeMap::from([(
+            "EXAMPLE_APP__SCALAR_LIST".to_owned(),
+            "[gamma, delta]".to_owned(),
+        )]);
+        let cli = vec!["nested.before=false".to_owned()];
+        let spec = LoadSpec::new("example-app", ANNOTATED_ARRAYS_DEFAULTS, &env, &cli)
+            .with_user_yaml(NamedYaml {
+                label: "user: ~/.config/example-app/config.yaml",
+                yaml: ANNOTATED_ARRAYS_USER,
+            })
+            .with_env_key_case(EnvKeyCase::SnakeCase);
+        let loaded: Loaded<AnnotatedArraysConfig> = load_from(&spec).unwrap();
+
+        let rendered = loaded.render_annotated_yaml().unwrap();
+
+        assert!(
+            !rendered.contains("tasks: [{}"),
+            "tasks must not collapse dicts to empty maps:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("tasks:  # user: ~/.config/example-app/config.yaml\n"),
+            "expected tasks block header with user provenance:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("  items:  # user: ~/.config/example-app/config.yaml\n"),
+            "expected nested items block header with user provenance:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("scalar_list: [gamma, delta]  # env: EXAMPLE_APP__SCALAR_LIST\n"),
+            "expected scalar_list with env provenance:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("  before: false  # cli: --set\n"),
+            "expected sibling key before nested items with CLI provenance:\n{rendered}"
+        );
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("  z_after: ") && line.ends_with("  # defaults")),
+            "expected sibling key after nested items with defaults provenance:\n{rendered}"
+        );
+
+        let reparsed_typed: AnnotatedArraysConfig = serde_yaml_ng::from_str(&rendered).unwrap();
+        assert_eq!(reparsed_typed, loaded.value);
+        assert_eq!(reparsed_typed.tasks.len(), 2);
+        assert_eq!(
+            reparsed_typed.tasks[0].trailing_blank.as_deref(),
+            Some("keep trailing newline\n\n")
+        );
+
+        let reloaded: Loaded<AnnotatedArraysConfig> = load_from(
+            &LoadSpec::new("example-app", &rendered, &BTreeMap::new(), &[])
+                .with_env_key_case(EnvKeyCase::SnakeCase),
+        )
+        .unwrap();
+        assert_eq!(reloaded.value, loaded.value);
+
+        let reparsed_raw: serde_yaml_ng::Value = serde_yaml_ng::from_str(&rendered).unwrap();
+        let reloaded_raw: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&reloaded.render_annotated_yaml().unwrap()).unwrap();
+        assert_eq!(reloaded_raw, reparsed_raw);
+    }
+
+    #[test]
+    fn render_annotated_yaml_env_and_cli_array_of_dicts_provenance_round_trip() {
+        let env = BTreeMap::from([(
+            "EXAMPLE_APP__TASKS".to_owned(),
+            "[{id: env-task, priority: 5, enabled: true, command: [/bin/echo, env]}]".to_owned(),
+        )]);
+        let env_spec = LoadSpec::new("example-app", ANNOTATED_ARRAYS_DEFAULTS, &env, &[])
+            .with_env_key_case(EnvKeyCase::SnakeCase);
+        let env_loaded: Loaded<AnnotatedArraysConfig> = load_from(&env_spec).unwrap();
+        let env_rendered = env_loaded.render_annotated_yaml().unwrap();
+
+        assert!(
+            env_rendered.contains("tasks:  # env: EXAMPLE_APP__TASKS\n"),
+            "expected env provenance on tasks block:\n{env_rendered}"
+        );
+        let env_reparsed: AnnotatedArraysConfig = serde_yaml_ng::from_str(&env_rendered).unwrap();
+        assert_eq!(env_reparsed, env_loaded.value);
+
+        let cli = vec![
+            "tasks=[{id: cli-task, priority: 1, enabled: true, command: [/bin/true]}]".to_owned(),
+        ];
+        let cli_spec = LoadSpec::new("example-app", ANNOTATED_ARRAYS_DEFAULTS, &env, &cli)
+            .with_env_key_case(EnvKeyCase::SnakeCase);
+        let cli_loaded: Loaded<AnnotatedArraysConfig> = load_from(&cli_spec).unwrap();
+        let cli_rendered = cli_loaded.render_annotated_yaml().unwrap();
+
+        assert!(
+            cli_rendered.contains("tasks:  # cli: --set\n"),
+            "expected cli provenance on tasks block:\n{cli_rendered}"
+        );
+        let cli_reparsed: AnnotatedArraysConfig = serde_yaml_ng::from_str(&cli_rendered).unwrap();
+        assert_eq!(cli_reparsed, cli_loaded.value);
+    }
+
+    #[test]
+    fn render_annotated_yaml_preserves_special_scalars_keys_and_leaf_dicts() {
+        let long_text = "word ".repeat(24).trim_end().to_owned();
+        let mut special_map = BTreeMap::new();
+        special_map.insert("true".to_owned(), Value::from("true"));
+        special_map.insert("123".to_owned(), Value::from("123"));
+        special_map.insert("a: b".to_owned(), Value::from("foo "));
+        special_map.insert(String::new(), Value::from(" leading"));
+        special_map.insert("doc_marker".to_owned(), Value::from("---"));
+        special_map.insert("doc_end".to_owned(), Value::from("..."));
+        special_map.insert("tilde".to_owned(), Value::from("~"));
+        special_map.insert("inf_str".to_owned(), Value::from(".inf"));
+        special_map.insert("control".to_owned(), Value::from("bell:\u{0007}\ttab"));
+        special_map.insert("long".to_owned(), Value::from(long_text));
+        special_map.insert(
+            "flow_chars".to_owned(),
+            Value::Array(
+                Tag::Default,
+                vec![
+                    Value::from("a, b"),
+                    Value::from("[bracket]"),
+                    Value::from("{brace}"),
+                    Value::from("line1\nline2"),
+                    Value::Char(Tag::Default, '\''),
+                ],
+            ),
+        );
+
+        let figment = Figment::new().merge(DictProvider::new("defaults", special_map.clone()));
+        let loaded: Loaded<BTreeMap<String, serde_yaml_ng::Value>> = Loaded {
+            value: figment.extract().unwrap(),
+            figment,
+        };
+        let rendered = loaded.render_annotated_yaml().unwrap();
+
+        let reparsed: BTreeMap<String, serde_yaml_ng::Value> =
+            serde_yaml_ng::from_str(&rendered).unwrap();
+        assert_eq!(reparsed, loaded.value);
+
+        // `format_yaml_leaf` itself also preserves dict entries rather than erasing them to `{}`.
+        let mut nested = Dict::new();
+        nested.insert("k".to_owned(), Value::from("v, 1"));
+        let leaf = format_yaml_leaf(&Value::Dict(Tag::Default, nested), "test").unwrap();
+        let parsed_leaf: BTreeMap<String, String> = serde_yaml_ng::from_str(&leaf).unwrap();
+        assert_eq!(parsed_leaf.get("k").map(String::as_str), Some("v, 1"));
     }
 }
