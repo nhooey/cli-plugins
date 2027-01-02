@@ -1,0 +1,18 @@
+schema_version: 1
+locks:
+  w-octocrab-issue-835:
+    watermark:
+      state: closed
+      labels: []
+      last_comment_id: 3677652173
+      comment_count: 3
+    updated_at: "2027-01-03"
+  w-octocrab-pr-842:
+    watermark:
+      state: closed
+      labels: []
+      draft: false
+      merged_at: "2025-12-20T11:56:01Z"
+      last_comment_id: 3677764610
+      comment_count: 1
+    updated_at: "2027-01-03"
