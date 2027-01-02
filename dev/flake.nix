@@ -9,6 +9,7 @@
       inputs.nixpkgs-lib.follows = "dev-nixpkgs";
     };
     dev-systems.url = "github:nix-systems/default";
+    citena.url = "github:nhooey/citena";
     crane.url = "github:ipetkov/crane";
     devshell = {
       url = "github:numtide/devshell";

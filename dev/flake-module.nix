@@ -19,6 +19,15 @@ in
       ...
     }:
     let
+      citenaPkgs = inputs.citena.packages.${pkgs.stdenv.hostPlatform.system};
+      citenaWorkaroundsSrc = lib.fileset.toSource {
+        root = ../citena;
+        fileset = ../citena;
+      };
+      citenaThreadCloseFixtureSrc = lib.fileset.toSource {
+        root = ../tests/citena-thread-close;
+        fileset = ../tests/citena-thread-close;
+      };
       craneLib = inputs.crane.mkLib pkgs;
       craneResult = craneChecks.mkCraneChecks {
         inherit lib pkgs craneLib;
@@ -38,6 +47,29 @@ in
       };
 
       checks = craneResult.checks // {
+        citena-workarounds =
+          pkgs.runCommand "citena-workarounds"
+            {
+              nativeBuildInputs = [ citenaPkgs.citena ];
+            }
+            ''
+              export HOME="$TMPDIR"
+              citena verify --strict --public-only --project "${citenaWorkaroundsSrc}"
+              touch "$out"
+            '';
+        citena-thread-close-fixture =
+          pkgs.runCommand "citena-thread-close-fixture"
+            {
+              nativeBuildInputs = [
+                citenaPkgs.citena
+                pkgs.jq
+              ];
+            }
+            ''
+              export HOME="$TMPDIR"
+              "${../tests/check-citena-thread-close.sh}" "${citenaThreadCloseFixtureSrc}"
+              touch "$out"
+            '';
         crane-checks-eval = import ../tests/crane-checks.nix {
           inherit lib pkgs craneLib;
           inherit (craneChecks) mkCraneChecks;
@@ -69,6 +101,8 @@ in
           Welcome to the cli-plugins dev shell. Run `menu` for commands.
         '';
         packages = [
+          citenaPkgs.citena
+          citenaPkgs.citena-capture-adapters
           pkgs.cargo
           pkgs.cargo-nextest
           pkgs.clippy

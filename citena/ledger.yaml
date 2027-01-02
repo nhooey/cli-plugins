@@ -1,0 +1,36 @@
+schema_version: 1
+ledger_id: cli-plugins-workarounds
+description: >-
+  Three-state workaround retirement canary observations for active upstream bug
+  workarounds in `cli-plugins`.
+entries:
+  - id: octocrab-retry-body-replay
+    subject: octocrab-retry-body-replay-workaround
+    observed_at: "2027-01-03"
+    outcome: confirmed
+    artifact_hashes:
+      crates/cli-auth-octocrab/src/lib.rs: sha256:b191de5856c3edc75a27d7c7598d56d68f1036c64b7df7b7be62c063c203ed63
+    witness_ids:
+      - octocrab-issue-835
+      - octocrab-pr-842
+      - octocrab-retry-body-replay-canary
+    details:
+      canary_command: cargo nextest run -p cli-auth-octocrab octocrab_retry_body_replay_retirement_canary
+      canary_contract:
+        "0": still-broken
+        "1": fixed
+        "2": inconclusive
+      observed_exit_code: 0
+      observed_verdict: still-broken
+      pinned_crate: octocrab 0.44.1
+      upstream_resolution: XAMPPRocky/octocrab#835 fixed by XAMPPRocky/octocrab#842 in v0.49.1
+      retirement_trigger: Upgrade workspace `octocrab` dependency to `>= 0.49.1` and verify canary transitions to `fixed`
+      deletion_targets:
+        - path: crates/cli-auth-octocrab/src/lib.rs
+          symbols:
+            - octocrab_from_with_user_agent (.add_retry_config(RetryConfig::None))
+            - octocrab_retry_body_replay_retirement_canary
+            - CanaryOutcome
+            - parse_content_length
+            - read_http_request_body
+            - classify_retry_canary

@@ -1,0 +1,26 @@
+schema_version: 1
+id: cli-plugins-workarounds-fixture
+title: Simulated thread-close fixture for octocrab workaround
+nodes:
+  - id: octocrab-retry-body-replay-workaround
+    kind: observation
+    title: Disable octocrab retry middleware on pinned 0.44.1 until upgrade to >= 0.49.1
+    verification_status: verified
+    witness_ids:
+      - octocrab-retry-body-replay-canary
+    citations:
+      - id: c-octocrab-issue-835
+        source_id: octocrab-issue-835
+        mode: cite
+      - id: c-octocrab-pr-842
+        source_id: octocrab-pr-842
+        mode: cite
+    extensions:
+      deletion_targets:
+        - path: crates/cli-auth-octocrab/src/lib.rs
+          symbols:
+            - octocrab_from_with_user_agent (.add_retry_config(RetryConfig::None))
+            - octocrab_retry_body_replay_retirement_canary
+    body: >-
+      Workaround tracked by {{ref:c-octocrab-issue-835}} and
+      {{ref:c-octocrab-pr-842}}.

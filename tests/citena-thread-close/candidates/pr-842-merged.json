@@ -1,0 +1,1 @@
+{"body":"Buffer cloneable request bodies so retried requests replay their payload.","comments":[{"author":"maintainer","body":"Merged for v0.49.1.","created_at":"2025-12-20T11:56:45Z","id":3677764610}],"draft":false,"labels":[],"merged_at":"2025-12-20T11:56:01Z","state":"closed"}

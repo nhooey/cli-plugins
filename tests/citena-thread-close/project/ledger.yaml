@@ -1,0 +1,19 @@
+schema_version: 1
+ledger_id: cli-plugins-workarounds-fixture
+entries:
+  - id: octocrab-retry-body-replay
+    subject: octocrab-retry-body-replay-workaround
+    observed_at: "2027-01-03"
+    outcome: confirmed
+    artifact_hashes:
+      crates/cli-auth-octocrab/src/lib.rs: sha256:b191de5856c3edc75a27d7c7598d56d68f1036c64b7df7b7be62c063c203ed63
+    witness_ids:
+      - octocrab-issue-835
+      - octocrab-pr-842
+      - octocrab-retry-body-replay-canary
+    details:
+      deletion_targets:
+        - path: crates/cli-auth-octocrab/src/lib.rs
+          symbols:
+            - octocrab_from_with_user_agent (.add_retry_config(RetryConfig::None))
+            - octocrab_retry_body_replay_retirement_canary

@@ -1,0 +1,72 @@
+schema_version: 1
+sources:
+  octocrab-issue-835:
+    path: github/XAMPPRocky/octocrab/issues/835.json
+    snapshot:
+      mode: verbatim
+      path: github/XAMPPRocky/octocrab/issues/835.json
+      sha256: sha256:7b47b30f9bff72506b20d87033175b89e85dba0fe9ee40a26fc17dbe36544e7a
+    witness:
+      kind: discussion
+      provider: github_issue
+      repo: XAMPPRocky/octocrab
+      number: 835
+      presentation_url: https://github.com/XAMPPRocky/octocrab/issues/835
+      title: "Retry layer does not correctly clone request body"
+      visibility: public
+    container:
+      kind: json_pointer
+      pointer: /state
+    span:
+      exact: open
+      match_mode: raw_markdown
+      type: TextQuoteSelector
+    hashes:
+      container_exact_sha256: sha256:35ff74aeea25311f4fe759a6b762c8cd41a79adb23dd5615b92cf215175a63e5
+      container_norm_sha256: sha256:35ff74aeea25311f4fe759a6b762c8cd41a79adb23dd5615b92cf215175a63e5
+      file_sha256: sha256:7b47b30f9bff72506b20d87033175b89e85dba0fe9ee40a26fc17dbe36544e7a
+      normalizer: builtin:jcs-json
+      quote_sha256: sha256:2348f998744212575d85959674f9607ab26f67708a917157472832386337c904
+  octocrab-pr-842:
+    path: github/XAMPPRocky/octocrab/pulls/842.json
+    snapshot:
+      mode: verbatim
+      path: github/XAMPPRocky/octocrab/pulls/842.json
+      sha256: sha256:5081e73650192735b6e130d59615f2c5e6e5acf0f46422e7002645b16409096d
+    witness:
+      kind: change_request
+      provider: github_pr
+      repo: XAMPPRocky/octocrab
+      number: 842
+      presentation_url: https://github.com/XAMPPRocky/octocrab/pull/842
+      title: "Send body for retried requests"
+      visibility: public
+    container:
+      kind: json_pointer
+      pointer: /state
+    span:
+      exact: open
+      match_mode: raw_markdown
+      type: TextQuoteSelector
+    hashes:
+      container_exact_sha256: sha256:35ff74aeea25311f4fe759a6b762c8cd41a79adb23dd5615b92cf215175a63e5
+      container_norm_sha256: sha256:35ff74aeea25311f4fe759a6b762c8cd41a79adb23dd5615b92cf215175a63e5
+      file_sha256: sha256:5081e73650192735b6e130d59615f2c5e6e5acf0f46422e7002645b16409096d
+      normalizer: builtin:jcs-json
+      quote_sha256: sha256:2348f998744212575d85959674f9607ab26f67708a917157472832386337c904
+  octocrab-retry-body-replay-canary:
+    witness:
+      kind: experiment
+      experiment_id: octocrab-retry-body-replay-retirement-canary
+      observed_at: "2027-01-03"
+      command:
+        - cargo
+        - nextest
+        - run
+        - -p
+        - cli-auth-octocrab
+        - octocrab_retry_body_replay_retirement_canary
+      protocol: three-state-workaround-canary
+      visibility: public
+      artifact_hashes:
+        crates/cli-auth-octocrab/src/lib.rs: sha256:b191de5856c3edc75a27d7c7598d56d68f1036c64b7df7b7be62c063c203ed63

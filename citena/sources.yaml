@@ -1,0 +1,109 @@
+schema_version: 1
+sources:
+  octocrab-issue-835:
+    path: github/XAMPPRocky/octocrab/issues/835.json
+    snapshot:
+      mode: verbatim
+      path: github/XAMPPRocky/octocrab/issues/835.json
+      sha256: sha256:810edaedf7596a4319ff0214e735d93bd9fc453e9c95879334e3afb9c74c5e1d
+    witness:
+      kind: discussion
+      provider: github_issue
+      repo: XAMPPRocky/octocrab
+      number: 835
+      comment_id: 3677652173
+      presentation_url: https://github.com/XAMPPRocky/octocrab/issues/835
+      locators:
+        - https://github.com/XAMPPRocky/octocrab/issues/835#issuecomment-3677652173
+      title: "Retry layer does not correctly clone request body"
+      visibility: public
+    container:
+      kind: json_pointer
+      pointer: /state
+    span:
+      exact: closed
+      match_mode: raw_markdown
+      type: TextQuoteSelector
+    hashes:
+      container_exact_sha256: sha256:02e31f51aa8b1b6a622c4f7c30fab328d711cad4c9da74b9965ada8aa15d9df2
+      container_norm_sha256: sha256:02e31f51aa8b1b6a622c4f7c30fab328d711cad4c9da74b9965ada8aa15d9df2
+      file_sha256: sha256:810edaedf7596a4319ff0214e735d93bd9fc453e9c95879334e3afb9c74c5e1d
+      normalizer: builtin:jcs-json
+      quote_sha256: sha256:c3eefb58d7c42440a9d4abec51d629544d635a6d936ff3c4d3fca96d611b3cf3
+    notes: >-
+      Upstream bug report documenting `octocrab`'s `Arc<RwLock<BoxBody>>` clone
+      bug that empties retried POST/PATCH bodies; closed as completed via
+      `XAMPPRocky/octocrab#842` in `v0.49.1`.
+  octocrab-pr-842:
+    path: github/XAMPPRocky/octocrab/pulls/842.json
+    snapshot:
+      mode: verbatim
+      path: github/XAMPPRocky/octocrab/pulls/842.json
+      sha256: sha256:4a8982c44fbe1bf00e61622a86bcf0eefe9e45dd30b97dc87088063985592c44
+    witness:
+      kind: change_request
+      provider: github_pr
+      repo: XAMPPRocky/octocrab
+      number: 842
+      comment_id: 3677764610
+      base_rev: c8b8228529d0a69a744c0f4e6db5280b6083559f
+      head_rev: 81623d072771d09067fcc170750a136214327dd2
+      presentation_url: https://github.com/XAMPPRocky/octocrab/pull/842
+      locators:
+        - https://github.com/XAMPPRocky/octocrab/pull/842#issuecomment-3677764610
+      title: "Send body for retried requests"
+      visibility: public
+    container:
+      kind: json_pointer
+      pointer: /merged_at
+    span:
+      exact: 2025-12-20T11:56:01Z
+      match_mode: raw_markdown
+      type: TextQuoteSelector
+    hashes:
+      container_exact_sha256: sha256:a79a022f43cb19e426feeba949a85e57edd2c7ae8c34cd14e1c0e1e372ba318b
+      container_norm_sha256: sha256:a79a022f43cb19e426feeba949a85e57edd2c7ae8c34cd14e1c0e1e372ba318b
+      file_sha256: sha256:4a8982c44fbe1bf00e61622a86bcf0eefe9e45dd30b97dc87088063985592c44
+      normalizer: builtin:jcs-json
+      quote_sha256: sha256:8f1364a7be066dfd53ff08c5218dfc341cccdb3cf39b5d397dfcf5478f691469
+    notes: >-
+      Upstream PR fixing retried request body replay by buffering cloneable
+      request bodies; merged 2025-12-20 and released in `octocrab 0.49.1`.
+  octocrab-retry-body-replay-canary:
+    witness:
+      kind: experiment
+      experiment_id: octocrab-retry-body-replay-retirement-canary
+      observed_at: "2027-01-03"
+      command:
+        - cargo
+        - nextest
+        - run
+        - -p
+        - cli-auth-octocrab
+        - octocrab_retry_body_replay_retirement_canary
+      protocol: three-state-workaround-canary
+      visibility: public
+      artifact_hashes:
+        crates/cli-auth-octocrab/src/lib.rs: sha256:b191de5856c3edc75a27d7c7598d56d68f1036c64b7df7b7be62c063c203ed63
+      details:
+        states:
+          "0": still-broken
+          "1": fixed
+          "2": inconclusive
+        observed_exit_code: 0
+        observed_state: still-broken
+        pinned_crate: octocrab 0.44.1
+        fixed_in_upstream_release: octocrab 0.49.1
+        deletion_targets:
+          - path: crates/cli-auth-octocrab/src/lib.rs
+            symbols:
+              - octocrab_from_with_user_agent (.add_retry_config(RetryConfig::None))
+              - octocrab_retry_body_replay_retirement_canary
+              - CanaryOutcome
+              - parse_content_length
+              - read_http_request_body
+              - classify_retry_canary
+    notes: >-
+      Offline loopback HTTP/1.1 canary probing `Octocrab::builder()` with
+      `RetryConfig::Simple(2)` against `503 -> 200` to confirm `octocrab 0.44.1`
+      still drops retried POST bodies.

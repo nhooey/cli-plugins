@@ -1,0 +1,10 @@
+schema_version: 1
+watch:
+  - id: w-octocrab-issue-835
+    kind: thread
+    source_id: octocrab-issue-835
+    path: github/XAMPPRocky/octocrab/issues/835.json
+  - id: w-octocrab-pr-842
+    kind: thread
+    source_id: octocrab-pr-842
+    path: github/XAMPPRocky/octocrab/pulls/842.json
